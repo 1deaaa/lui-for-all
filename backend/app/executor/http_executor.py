@@ -76,10 +76,10 @@ class HTTPExecutor:
             "trace_id": self.trace_id,
             "method": method,
             "url": url,
-            "request_headers": request_headers,
-            "request_body": request_body,
+            "request_headers": default_redactor.redact_response(request_headers),
+            "request_body": default_redactor.redact_response(request_body),
             "status_code": status_code,
-            "response_body": response_body,
+            "response_body": default_redactor.redact_response(response_body),
             "duration_ms": duration_ms,
             "error": error,
         }

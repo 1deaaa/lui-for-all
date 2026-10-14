@@ -21,6 +21,11 @@ class RedactionRule(BaseModel):
 # 默认脱敏规则
 DEFAULT_REDACTION_RULES = [
     RedactionRule(
+        field_name=r"^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|access[_-]?token|refresh[_-]?token|id[_-]?token)$",
+        pattern=r".+",
+        replacement="***REDACTED***",
+    ),
+    RedactionRule(
         field_name="password",
         pattern=r".*",
         replacement="***REDACTED***",

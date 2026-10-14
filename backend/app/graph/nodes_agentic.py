@@ -23,6 +23,7 @@ from app.llm.prompts import AGENTIC_LOOP_SYSTEM_PROMPT
 from app.runtime import get_runtime_emitter
 from app.services.execution_service import ExecutionService
 from app.config import settings
+from app.policy.redaction import default_redactor
 
 logger = logging.getLogger(__name__)
 
@@ -93,14 +94,13 @@ async def _ensure_project_token(state: GraphState) -> str | None:
             }
             logger.info(
                 f"[token_cache] project={project_id} 登录成功 "
-                f"auth_mode={auth_mode} cookie_name={cookie_name} "
-                f"token={token[:8]}..."
+                f"auth_mode={auth_mode} cookie_name={cookie_name}"
             )
         else:
             logger.warning(
                 f"[token_cache] project={project_id} 登录失败，"
                 f"状态码={result.get('status_code')} "
-                f"响应体={str(result.get('response_body', ''))[:200]}"
+                "响应体已省略"
             )
         return token
 
@@ -412,10 +412,11 @@ async def _execute_http(
         redact_response=(effective_safety == "readonly_sensitive"),
     )
 
-    # 先尝试从响应体捕获 token（Bearer 模式）
-    auth.capture_token(response_body)
-    # 再尝试从响应 cookies 捕获（Cookie/Session 模式）
-    auth.capture_from_cookies(executor.last_response_cookies)
+    # 只允许登录路由产生认证材料，避免普通接口响应污染项目级 token 缓存。
+    is_login_route = route_id == state.get("project_login_route_id")
+    if is_login_route:
+        auth.capture_token(response_body)
+        auth.capture_from_cookies(executor.last_response_cookies)
 
     logger.info(
         f"[http] {method} {full_url} → {status_code} ({duration_ms}ms) | "
@@ -425,10 +426,7 @@ async def _execute_http(
     if status_code == 401:
         logger.warning(
             f"[http] 401 详情 | url={full_url} | "
-            f"sent_token={bearer_token[:8] + '...' if bearer_token else 'None'} | "
-            f"resp_body={str(response_body)[:200]} | "
-            f"resp_cookies={executor.last_response_cookies} | "
-            f"resp_headers_auth={executor.last_response_headers.get('www-authenticate', 'N/A')}"
+            "响应体、Cookie 和认证头已省略"
         )
 
     return {
@@ -586,9 +584,11 @@ async def _execute_read_call(
                 "route_id": route_id,
                 "method": result["method"],
                 "url": result["url"],
-                "request_body": result["parameters"],
+                "request_body": default_redactor.redact_response(result["parameters"]),
                 "status_code": status_code,
-                "response_body": response_body if isinstance(response_body, dict) else {"text": str(response_body)},
+                "response_body": default_redactor.redact_response(
+                    response_body if isinstance(response_body, dict) else {"text": str(response_body)}
+                ),
                 "duration_ms": duration_ms,
                 "redacted": False,
                 "error": None,
