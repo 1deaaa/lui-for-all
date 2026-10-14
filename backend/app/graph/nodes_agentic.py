@@ -9,6 +9,7 @@ import logging
 import re
 import uuid
 from typing import Any
+from urllib.parse import quote
 
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.types import interrupt
@@ -218,7 +219,7 @@ def _resolve_effective_safety(
                 route_id, claimed, server_safety,
             )
         return server_safety
-    return claimed or "readonly_safe"
+    return "critical"
 
 
 def _build_capability_list(available_capabilities: list[dict]) -> str:
@@ -292,6 +293,20 @@ def _parse_route(route_id: str) -> tuple[str, str]:
     return "GET", route_id
 
 
+def _find_registered_route(available_capabilities: list[dict], route_id: str) -> dict[str, Any] | None:
+    """只从服务端能力表解析路由，拒绝 LLM 临时拼接的 route_id。"""
+    for capability in available_capabilities or []:
+        for route in capability.get("backed_by_routes") or []:
+            if isinstance(route, dict) and str(route.get("route_id") or "") == route_id:
+                return route
+        if str(capability.get("capability_id") or "") == route_id:
+            return next(
+                (route for route in capability.get("backed_by_routes") or [] if isinstance(route, dict)),
+                None,
+            )
+    return None
+
+
 async def _execute_http(
     route_id: str,
     parameters: dict,
@@ -304,7 +319,15 @@ async def _execute_http(
     from app.executor.http_executor import HTTPExecutor
     from app.services.auth_session_service import AuthSessionService
 
-    method, path = _parse_route(route_id)
+    registered_route = _find_registered_route(state.get("available_capabilities", []), route_id)
+    if not registered_route:
+        raise ValueError(f"路由未登记或已失效: {route_id}")
+
+    parsed_method, parsed_path = _parse_route(route_id)
+    method = str(registered_route.get("method") or parsed_method).upper()
+    path = str(registered_route.get("path") or parsed_path)
+    if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+        raise ValueError(f"路由方法不受支持: {method}")
     route_hints = _find_route_parameter_hints(state, route_id)
 
     # 替换路径模板变量
@@ -312,7 +335,7 @@ async def _execute_http(
     remaining = dict(parameters)
     for key in path_param_keys:
         if key in remaining:
-            path = path.replace(f'{{{key}}}', str(remaining.pop(key)))
+            path = path.replace(f'{{{key}}}', quote(str(remaining.pop(key)), safe=""))
     parameters = remaining
 
     # 按参数声明位置拆分，避免将 query/header/cookie 错塞进 body 导致 422
@@ -336,7 +359,7 @@ async def _execute_http(
         elif location == "path":
             placeholder = f"{{{key_str}}}"
             if placeholder in path:
-                path = path.replace(placeholder, str(value))
+                path = path.replace(placeholder, quote(str(value), safe=""))
             else:
                 query_params[key_str] = value
         else:
@@ -652,7 +675,12 @@ async def _execute_stream_call(
         cookie_name = cached.get("cookie_name")
 
     # 构建 URL 和 headers
-    method, path = _parse_route(route_id)
+    registered_route = _find_registered_route(state.get("available_capabilities", []), route_id)
+    if not registered_route:
+        raise ValueError(f"路由未登记或已失效: {route_id}")
+    parsed_method, parsed_path = _parse_route(route_id)
+    method = str(registered_route.get("method") or parsed_method).upper()
+    path = str(registered_route.get("path") or parsed_path)
     route_hints = _find_route_parameter_hints(state, route_id)
 
     # 替换路径模板变量
@@ -660,7 +688,7 @@ async def _execute_stream_call(
     remaining = dict(parameters)
     for key in path_param_keys:
         if key in remaining:
-            path = path.replace(f'{{{key}}}', str(remaining.pop(key)))
+            path = path.replace(f'{{{key}}}', quote(str(remaining.pop(key)), safe=""))
     parameters = remaining
 
     # 按参数位置拆分（仅 query 用于 SSE，query+body 用于分页）
@@ -926,6 +954,17 @@ async def agentic_loop_node(state: GraphState, config: RunnableConfig) -> dict[s
 
         # 分流：只读立即执行，写入排队审批（以服务端能力表回查为准）
         available_caps = state.get("available_capabilities", [])
+        rejected_calls = [
+            c for c in calls
+            if not _find_registered_route(available_caps, str(c.get("route_id") or ""))
+        ]
+        for rejected in rejected_calls:
+            logger.warning("[route-guard] 拒绝未登记路由: %s", rejected.get("route_id"))
+
+        calls = [
+            c for c in calls
+            if _find_registered_route(available_caps, str(c.get("route_id") or ""))
+        ]
         read_calls = [
             c for c in calls
             if _resolve_effective_safety(
@@ -1069,7 +1108,11 @@ async def agentic_loop_node(state: GraphState, config: RunnableConfig) -> dict[s
                         approved_write_results.append(f'write_id={wid} route={rid} → 用户已拒绝')
 
         # 将本轮工具结果追加为 observation 消息
-        all_results = tool_results_summary + approved_write_results
+        rejected_summaries = [
+            f'route={item.get("route_id", "")} → 路由未登记或已失效，已拒绝执行'
+            for item in rejected_calls
+        ]
+        all_results = tool_results_summary + approved_write_results + rejected_summaries
         if all_results:
             observation_content = "【工具执行结果】\n" + "\n\n".join(all_results)
             new_history.append({
@@ -1101,6 +1144,21 @@ async def agentic_loop_node(state: GraphState, config: RunnableConfig) -> dict[s
             }
 
         # 安全等级分流（与 call 分支一致，以服务端能力表回查为准）
+        if not _find_registered_route(state.get("available_capabilities", []), str(call.get("route_id") or "")):
+            route_id = str(call.get("route_id") or "")
+            logger.warning("[route-guard] 拒绝未登记流式路由: %s", route_id)
+            new_history.append({
+                "role": "user",
+                "content": f"【工具执行结果】\nroute={route_id} → 路由未登记或已失效，已拒绝执行",
+            })
+            _task_run_llm_cache.pop(cache_key, None)
+            return {
+                "agentic_done": False,
+                "agentic_iterations": iterations,
+                "agentic_history": existing_history + new_history,
+                "execution_artifacts": new_artifacts,
+            }
+
         safety_level = _resolve_effective_safety(
             state.get("available_capabilities", []),
             call.get("route_id", ""),
