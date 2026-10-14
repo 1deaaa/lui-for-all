@@ -117,6 +117,11 @@ class Settings(BaseSettings):
         description="允许源码发现访问的根目录（逗号分隔，默认项目根目录）",
     )
 
+    cors_allowed_origins: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173",
+        description="允许跨域访问的来源（逗号分隔）",
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-import random
+import secrets
 import string
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
@@ -34,7 +34,7 @@ _CODE_LENGTH = 20
 
 def _generate_code(length: int = _CODE_LENGTH) -> str:
     """生成随机兑换码。"""
-    return "".join(random.choices(_CODE_CHARS, k=length))
+    return "".join(secrets.choice(_CODE_CHARS) for _ in range(length))
 
 
 class RedeemCodeNotFoundError(ValueError):

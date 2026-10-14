@@ -9,7 +9,7 @@ services:
       LUI_DEBUG: "false"
       LUI_DB_PATH: /app/workspace/lui.db
       LUI_MCP_API_TOKEN: ${LUI_MCP_API_TOKEN:-}
-      LLM_KEY: ${LLM_KEY:-test-master-key}
+      LLM_KEY: ${LLM_KEY:?请显式配置 LLM_KEY}
       AGENT_MATCHBOX_HOME: /app/workspace/agent_matchbox
     volumes:
       - lui_workspace:/app/workspace
