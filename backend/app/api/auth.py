@@ -10,13 +10,15 @@ import json
 import logging
 import os
 import secrets
+import time
+from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import jwt
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.config import WORKSPACE_DIR, settings
@@ -199,7 +201,30 @@ key: f"{project_id}:{username}"
 value: {"token": str, "auth_mode": str, "cookie_name": str, "captured_at": datetime}
 """
 
+_auth_attempts: dict[str, deque[float]] = defaultdict(deque)
+_AUTH_WINDOW_SECONDS = 60.0
+_AUTH_MAX_ATTEMPTS = 10
 
+
+def _check_auth_rate_limit(request: Request, identity: str) -> None:
+    """对认证入口做短窗口限流，避免暴力尝试和匿名代理被滥用。"""
+    client_host = request.client.host if request.client else "unknown"
+    key = f"{client_host}:{identity.strip().lower()[:128]}"
+    now = time.monotonic()
+    attempts = _auth_attempts[key]
+    while attempts and now - attempts[0] > _AUTH_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= _AUTH_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="认证请求过于频繁，请稍后重试",
+            headers={"Retry-After": str(int(_AUTH_WINDOW_SECONDS))},
+        )
+    attempts.append(now)
+    if len(_auth_attempts) > 4096:
+        stale_keys = [key for key, values in _auth_attempts.items() if not values or now - values[-1] > _AUTH_WINDOW_SECONDS]
+        for stale_key in stale_keys[:1024]:
+            _auth_attempts.pop(stale_key, None)
 # ── API 端点 ──
 
 @router.get("/status", response_model=AuthStatusResponse)
@@ -209,8 +234,9 @@ async def get_auth_status():
 
 
 @router.post("/setup", response_model=PasswordSetupResponse)
-async def setup_password(payload: PasswordSetupRequest):
+async def setup_password(request: Request, payload: PasswordSetupRequest):
     """首次设置密码（仅当密码未设置时可用）"""
+    _check_auth_rate_limit(request, "setup")
     if _is_password_set():
         raise HTTPException(status_code=409, detail="密码已设置，无法重复设置")
 
@@ -225,8 +251,9 @@ async def setup_password(payload: PasswordSetupRequest):
 
 
 @router.post("/login", response_model=LoginResponse)
-async def login(payload: LoginRequest):
+async def login(request: Request, payload: LoginRequest):
     """登录验证"""
+    _check_auth_rate_limit(request, "admin-login")
     if not _is_password_set():
         raise HTTPException(status_code=400, detail="密码尚未设置，请先设置密码")
 
@@ -279,8 +306,9 @@ class UserLoginResponse(BaseModel):
 
 
 @router.post("/user-login", response_model=UserLoginResponse)
-async def user_login(payload: UserLoginRequest):
+async def user_login(request: Request, payload: UserLoginRequest):
     """终端用户登录 — 通过目标系统登录接口验证凭据，签发 User JWT"""
+    _check_auth_rate_limit(request, f"user-login:{payload.project_slug}:{payload.username}")
     from app.db import async_session
     from app.repositories.project_repository import ProjectRepository
     from app.services.auth_session_service import AuthSessionService
