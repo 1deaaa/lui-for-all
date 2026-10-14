@@ -115,7 +115,8 @@ const computeDesiredWidth = (code: string): number | null => {
 mermaid.initialize({
   startOnLoad: false,
   theme: 'default',
-  securityLevel: 'loose',
+  // strict 模式禁止通过 Mermaid 图形注入 HTML 和事件处理器。
+  securityLevel: 'strict',
   flowchart: {
     useMaxWidth: true,
   },

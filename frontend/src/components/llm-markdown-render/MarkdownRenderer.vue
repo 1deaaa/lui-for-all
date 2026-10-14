@@ -7,6 +7,7 @@
     <VueMarkdown 
       ref="markdownRenderer"
       :content="content"
+      :md="markdown"
       :plugin="plugins"
       :fence-plugin="fencePlugins"
       class="rendered-content"
@@ -19,6 +20,7 @@ import { ref, onMounted, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import VueMarkdown from 'vue-markdown-stream'
 import 'vue-markdown-stream/dist/index.css'
+import MarkdownIt from 'markdown-it'
 import { full as emoji } from 'markdown-it-emoji'
 import markdownItTexmath from 'markdown-it-texmath'
 import 'katex/dist/katex.min.css'
@@ -46,6 +48,13 @@ export default {
     const { t, locale } = useI18n()
     const markdownRenderer = ref(null)
     const rootEl = ref(null)
+
+    // 显式关闭原始 HTML，避免 LLM 输出被当作浏览器标记执行。
+    const markdown = new MarkdownIt({
+      html: false,
+      linkify: true,
+      breaks: true,
+    })
     
     // 启用 emoji 与 LaTeX(KaTeX) 渲染（行内与块级）
     // markdown-it-katex 默认支持 $...$ 与 $$...$$ 语法
@@ -180,6 +189,7 @@ export default {
     return {
       markdownRenderer,
       rootEl,
+      markdown,
       plugins,
       fencePlugins
     }

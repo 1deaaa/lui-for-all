@@ -34,6 +34,17 @@ const paginatedRows = computed(() => {
 function handlePageChange(page: number) {
   currentPage.value = page
 }
+
+function safeLink(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined
+  try {
+    const url = new URL(value, window.location.origin)
+    if (!['http:', 'https:', 'mailto:'].includes(url.protocol)) return undefined
+    return url.href
+  } catch {
+    return undefined
+  }
+}
 </script>
 
 <template>
@@ -56,7 +67,14 @@ function handlePageChange(page: number) {
             <el-tag size="small">{{ row[col.key] }}</el-tag>
           </template>
           <template v-else-if="col.type === 'link'">
-            <el-link type="primary" :href="row[col.key]">{{ row[col.key] }}</el-link>
+            <el-link
+              v-if="safeLink(row[col.key])"
+              type="primary"
+              :href="safeLink(row[col.key])"
+              target="_blank"
+              rel="noopener noreferrer"
+            >{{ row[col.key] }}</el-link>
+            <span v-else>{{ row[col.key] }}</span>
           </template>
           <template v-else>
             {{ row[col.key] }}

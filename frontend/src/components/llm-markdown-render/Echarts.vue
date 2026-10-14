@@ -161,11 +161,10 @@ watch(
       if (!match) {
         throw new Error("在传入的配置中找不到有效的JSON对象");
       }
-      const jsonStr = match;
+      const jsonStr = match[0];
       
-      // 使用 new Function() 来解析包含函数的JS对象字符串，比eval更安全
-      const func = new Function(`return (${jsonStr})`);
-      option.value = func();
+      // 图表配置必须是纯 JSON，禁止执行 LLM 输出中的任意 JavaScript。
+      option.value = JSON.parse(jsonStr);
       renderCharts()
     } catch (err) {
       console.error('解析Echarts配置失败:', err, val);

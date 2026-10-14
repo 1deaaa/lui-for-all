@@ -35,6 +35,9 @@ importers:
       katex:
         specifier: ^0.16.44
         version: 0.16.44
+      markdown-it:
+        specifier: 14.1.1
+        version: 14.1.1
       markdown-it-emoji:
         specifier: ^3.0.0
         version: 3.0.0
