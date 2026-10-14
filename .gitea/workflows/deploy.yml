@@ -52,6 +52,9 @@ jobs:
           git submodule update --init --recursive || true
 
       - name: 构建 Docker 镜像
+        env:
+          LLM_KEY: ${{ secrets.LLM_KEY }}
+          LUI_MCP_API_TOKEN: ${{ secrets.LUI_MCP_API_TOKEN }}
         run: |
           echo "开始构建镜像..."
           docker version
@@ -82,7 +85,11 @@ jobs:
             exit 1
           fi
 
-          export LLM_KEY="${LLM_KEY:-test-master-key}"
+          if [ -z "${LLM_KEY:-}" ]; then
+            echo "未配置 secrets.LLM_KEY，拒绝使用默认主密钥继续部署"
+            exit 1
+          fi
+          export LLM_KEY
           export LUI_MCP_API_TOKEN="${LUI_MCP_API_TOKEN:-}"
 
           echo "启动容器编排..."
