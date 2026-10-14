@@ -9,6 +9,7 @@ services:
       LUI_DEBUG: "false"
       LUI_DB_PATH: /app/workspace/lui.db
       LUI_MCP_API_TOKEN: ${LUI_MCP_API_TOKEN:-}
+      LUI_OUTBOUND_HOST_ALLOWLIST: ${LUI_OUTBOUND_HOST_ALLOWLIST:-sample-fastapi,sample-node,localhost,127.0.0.1}
       LLM_KEY: ${LLM_KEY:?请显式配置 LLM_KEY}
       AGENT_MATCHBOX_HOME: /app/workspace/agent_matchbox
     volumes:
