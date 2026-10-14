@@ -2,6 +2,7 @@
 import { onMounted, ref, computed, watch } from 'vue'
 import axios from 'axios'
 import DOMPurify from 'dompurify'
+import hljs from 'highlight.js/lib/common'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { getLocale, setLocale, SUPPORTED_LOCALES, type AppLocale } from '@/i18n'
@@ -869,11 +870,7 @@ async function copyMcpJson() {
 
 function highlightJson(code: string) {
   let html = code
-  // @ts-ignore
-  if (window.hljs) {
-    // @ts-ignore
-    html = window.hljs.highlight(code, { language: 'json' }).value
-  }
+  html = hljs.highlight(code, { language: 'json' }).value
   return DOMPurify.sanitize(html, {
     ALLOWED_TAGS: ['span'],
     ALLOWED_ATTR: ['class', 'style'],

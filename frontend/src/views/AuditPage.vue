@@ -2,6 +2,7 @@
 import { ref, onMounted, watch } from 'vue'
 import axios from 'axios'
 import DOMPurify from 'dompurify'
+import hljs from 'highlight.js/lib/common'
 import { useI18n } from 'vue-i18n'
 
 // ==================== 状态 ====================
@@ -199,11 +200,7 @@ function highlightJson(val: any): string {
   }
   const str = typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2)
   let html = str
-  // @ts-ignore
-  if (window.hljs) {
-    // @ts-ignore
-    html = window.hljs.highlight(str, { language: 'json' }).value
-  }
+  html = hljs.highlight(str, { language: 'json' }).value
   // 审计数据来自上游业务系统，不可信：hljs 输出同样经过净化后才可 v-html
   return DOMPurify.sanitize(html, {
     ALLOWED_TAGS: ['span'],
