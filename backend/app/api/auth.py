@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.config import WORKSPACE_DIR, settings
+from app.services.outbound_url import validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -307,7 +308,8 @@ async def user_login(payload: UserLoginRequest):
     }
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        validate_outbound_url(url)
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             resp = await client.request(
                 method=method_str.upper() or "POST",
                 url=url,

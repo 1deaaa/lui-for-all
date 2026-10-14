@@ -105,6 +105,18 @@ class Settings(BaseSettings):
         description="OTLP 导出端点 (如 http://localhost:4317)",
     )
 
+    # 出站请求允许访问的内部主机，使用逗号分隔的精确主机名或 IP。
+    # 默认拒绝回环、私网、链路本地和保留地址，内网部署必须显式配置。
+    outbound_host_allowlist: str = Field(
+        default="",
+        description="允许出站访问的内部主机名或 IP（逗号分隔）",
+    )
+
+    source_allowed_roots: str = Field(
+        default="",
+        description="允许源码发现访问的根目录（逗号分隔，默认项目根目录）",
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:

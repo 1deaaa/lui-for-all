@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.config import settings
+from app.services.outbound_url import validate_outbound_url
 from app.schemas.route_map import (
     HttpMethod,
     ParameterLocation,
@@ -30,7 +31,8 @@ class OpenAPIIngestor:
 
     async def fetch_openapi(self) -> dict[str, Any]:
         """获取 OpenAPI 文档"""
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        validate_outbound_url(self.openapi_url)
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             response = await client.get(self.openapi_url)
             response.raise_for_status()
             return response.json()

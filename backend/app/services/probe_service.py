@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.project import RoleProfile, RouteAccessibility
 from app.repositories.project_repository import ProjectRepository
 from app.services.auth_session_service import AuthSessionService
+from app.services.outbound_url import validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,8 @@ async def _login_for_probe(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT) as client:
+        validate_outbound_url(url)
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT, follow_redirects=False) as client:
             resp = await client.request(
                 method=method_str.upper() or "POST",
                 url=url,
@@ -153,7 +155,8 @@ async def run_probe(
         project = await project_repo.get_by_id(profile.project_id)
         base_url = project.base_url.rstrip("/") if project else ""
 
-        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT) as client:
+        validate_outbound_url(base_url)
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT, follow_redirects=False) as client:
             for route_info in routes:
                 method = route_info.get("method", "GET")
                 path = route_info.get("path", "/")

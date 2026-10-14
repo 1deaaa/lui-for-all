@@ -12,6 +12,8 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field
 
+from app.services.outbound_url import validate_outbound_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -78,8 +80,10 @@ class StreamHTTPCollector:
         status = "collected"
 
         try:
+            validate_outbound_url(url)
             async with httpx.AsyncClient(
-                timeout=max_duration + self.SSE_TIMEOUT_BUFFER
+                timeout=max_duration + self.SSE_TIMEOUT_BUFFER,
+                follow_redirects=False,
             ) as client:
                 async with client.stream(
                     "GET", url, headers=headers, params=params
@@ -175,7 +179,8 @@ class StreamHTTPCollector:
                 req_params[page_param] = page_num
 
             try:
-                async with httpx.AsyncClient(timeout=30.0) as client:
+                validate_outbound_url(url)
+                async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
                     resp = await client.get(url, headers=headers, params=req_params)
 
                 if resp.status_code >= 400:

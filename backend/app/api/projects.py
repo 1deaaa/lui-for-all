@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import PROJECT_ROOT
+from app.config import PROJECT_ROOT, settings
 from app.db import async_session, get_session
 from app.discovery.route_extractor import RouteExtractor
 from app.models.audit import Approval, HttpExecution, ModelCall, PolicyVerdictRecord
@@ -26,6 +26,7 @@ from app.repositories.audit_repository import AuditRepository
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.session_repository import SessionRepository
 from app.repositories.task_repository import TaskRepository
+from app.services.outbound_url import validate_outbound_url
 
 router = APIRouter()
 
@@ -165,10 +166,25 @@ def _verify_source_path(source_path: str) -> dict:
     from app.discovery.adapters import get_adapter, list_adapters
 
     in_container = _is_running_in_container()
-    path = Path(source_path)
+    try:
+        path = _normalize_source_path(source_path)
+    except ValueError as exc:
+        return {
+            "source_path": source_path,
+            "accessible": False,
+            "is_directory": False,
+            "readable": False,
+            "framework_detected": None,
+            "adapter_name": None,
+            "available_adapters": [],
+            "file_count": 0,
+            "sample_files": [],
+            "running_in_container": in_container,
+            "hint": str(exc),
+        }
 
     result: dict = {
-        "source_path": source_path,
+        "source_path": str(path),
         "accessible": False,
         "is_directory": False,
         "readable": False,
@@ -222,7 +238,7 @@ def _verify_source_path(source_path: str) -> dict:
         return result
 
     # 框架检测
-    adapter = get_adapter(source_path)
+    adapter = get_adapter(str(path))
     if adapter:
         result["framework_detected"] = adapter.NAME
         result["adapter_name"] = adapter.NAME
@@ -234,6 +250,20 @@ def _verify_source_path(source_path: str) -> dict:
         )
 
     return result
+
+
+def _normalize_source_path(source_path: str) -> Path:
+    """解析源码路径并阻止通过父目录或符号链接逃逸。"""
+    candidate = Path(source_path).expanduser().resolve(strict=False)
+    configured_roots = [
+        Path(item.strip()).expanduser().resolve(strict=False)
+        for item in str(settings.source_allowed_roots or "").split(",")
+        if item.strip()
+    ] or [PROJECT_ROOT.resolve()]
+    if not any(candidate == root or root in candidate.parents for root in configured_roots):
+        roots = "、".join(str(root) for root in configured_roots)
+        raise ValueError(f"源码路径必须位于允许的项目根目录内：{roots}")
+    return candidate
 
 
 def _is_running_in_container() -> bool:
@@ -379,9 +409,10 @@ async def _resolve_import_routes_openapi_first(
     auth_blocked_status: int | None = None
 
     try:
-        async with httpx.AsyncClient(timeout=timeout, verify=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             for test_url in probe_urls:
                 try:
+                    validate_outbound_url(test_url)
                     response = await client.get(test_url)
                 except httpx.TimeoutException:
                     probe_issues.append(f"{test_url} 超时")
@@ -639,7 +670,7 @@ async def import_project(
         login_route_id=request.login_route_id,
         login_field_username=request.login_field_username or "username",
         login_field_password=request.login_field_password or "password",
-        source_path=request.source_path,
+        source_path=verification["source_path"],
         discovery_status="pending",
         metadata_={
             "discovery_progress": 0,
@@ -677,11 +708,18 @@ async def resolve_project_slug(
 @router.post("/fetch-routes")
 async def fetch_routes(request: FetchRoutesRequest):
     """从 OpenAPI 地址拉取路由列表，供前端选择登录接口"""
+    normalized_source_path = request.source_path
+    if request.source_path:
+        source_info = _verify_source_path(request.source_path)
+        if not source_info["accessible"]:
+            raise HTTPException(status_code=400, detail=source_info.get("hint") or "源码路径不可用")
+        normalized_source_path = source_info["source_path"]
+
     try:
         result = await _resolve_import_routes_openapi_first(
             base_url=request.base_url,
             openapi_url=request.openapi_url,
-            source_path=request.source_path,
+            source_path=normalized_source_path,
             timeout=10.0,
         )
     except HTTPException:
@@ -716,7 +754,8 @@ async def verify_login(request: VerifyLoginRequest):
     }
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+        validate_outbound_url(url)
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             resp = await client.request(
                 method=method_str.upper(),
                 url=url,
@@ -745,14 +784,17 @@ async def test_connection(request: TestConnectionRequest):
     """测试指定基地址或 OpenApiURL 的连通性，同时检测 source_path 可达性"""
     # 源码路径可达性检测
     source_path_info = None
+    normalized_source_path = request.source_path
     if request.source_path:
         source_path_info = _verify_source_path(request.source_path)
+        if source_path_info["accessible"]:
+            normalized_source_path = source_path_info["source_path"]
 
     try:
         result = await _resolve_import_routes_openapi_first(
             base_url=request.base_url,
             openapi_url=request.openapi_url,
-            source_path=request.source_path,
+            source_path=normalized_source_path,
             timeout=10.0,
         )
         response = {

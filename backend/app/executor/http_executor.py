@@ -13,6 +13,7 @@ from opentelemetry.trace import Status, StatusCode
 
 from app.config import settings
 from app.policy.redaction import default_redactor
+from app.services.outbound_url import validate_outbound_url
 
 # 获取 tracer
 tracer = trace.get_tracer(__name__)
@@ -109,6 +110,7 @@ class HTTPExecutor:
             tuple: (状态码, 响应体, 耗时毫秒)
         """
         url = f"{self.base_url.rstrip('/')}{path}"
+        validate_outbound_url(url)
         request_headers = self._inject_trace_headers(headers or {})
 
         start_time = time.time()
@@ -122,7 +124,7 @@ class HTTPExecutor:
             span.set_attribute("http.target", path)
 
             try:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
                     response = await client.request(
                         method=method,
                         url=url,
