@@ -1,10 +1,13 @@
 <template>
-  <div 
-    class="markdown-renderer" 
+  <div
+    class="markdown-renderer"
     :class="{ 'streaming-mode': streaming }"
     ref="rootEl"
   >
-    <VueMarkdown 
+    <!-- 公式保护后渲染：闭合公式以占位符进入流式切分，渲染完成后还原为 KaTeX -->
+    <div v-if="useProtectedRender" class="rendered-content" v-html="protectedHtml" />
+    <VueMarkdown
+      v-else
       ref="markdownRenderer"
       :content="content"
       :md="markdown"
@@ -16,13 +19,14 @@
 </template>
 
 <script>
-import { ref, onMounted, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import VueMarkdown from 'vue-markdown-stream'
 import 'vue-markdown-stream/dist/index.css'
 import MarkdownIt from 'markdown-it'
 import { full as emoji } from 'markdown-it-emoji'
 import markdownItTexmath from 'markdown-it-texmath'
+import katex from 'katex'
 import 'katex/dist/katex.min.css'
 // 如果有 MermaidChart.vue 文件，可以导入它
 import MermaidChart from './MermaidChart.vue'
@@ -55,6 +59,15 @@ export default {
       linkify: true,
       breaks: true,
     })
+    // 公式保护渲染的正文用「不挂 texmath」的实例：真实公式已抽成占位符，剩下的 $$/$ 只是正文提及
+    // （如「用 $$ 定界」、「独立公式的代码跨段提及」），若再挂 texmath 会被插件误配对，吞掉真正的块级公式。
+    // 单条公式的 KaTeX 输出由 renderMathHtml 直调 katex 生成，不经 markdown-it 转义层。
+    const markdownNoMath = new MarkdownIt({
+      html: false,
+      linkify: true,
+      breaks: true,
+    })
+    markdownNoMath.use(emoji)
     
     // 启用 emoji 与 LaTeX(KaTeX) 渲染（行内与块级）
     // markdown-it-katex 默认支持 $...$ 与 $$...$$ 语法
@@ -70,6 +83,173 @@ export default {
         }
       }]
     ]
+
+    // 公式保护：vue-markdown-stream 按字符增量切分，未闭合的公式会在半截状态
+    // 被当普通文本固化（表现为 frac/text 散成逐字、块级公式整段消失）。
+    // 这里在文本进入渲染器前，把已闭合的公式抽成不可切分的占位符，渲染后
+    // 再把占位符替换回 KaTeX 输出；未闭合的尾巴原样保留（闭合后下一帧再抽取）。
+    const MATH_PLACEHOLDER_PREFIX = '\uE000MATH'
+    const MATH_PLACEHOLDER_SUFFIX = '\uE001'
+
+    // 判断一段候选 $$...$$ 内容是否是真正的块级公式：
+    // 真公式含 LaTeX 命令（\frac/\text/\sqrt…）或数学结构符号（^ _ { } = < > / 上标下标）；
+    // 正文对定界符的提及（如「用 $$ 定界）：」与真公式起点误配出的候选）不含这些信号，
+    // 且以中文句读收尾。两者任一不满足都判为提及而非公式，避免朴素配对吞掉正文。
+    function isRealDisplayMath(content) {
+      const c = content.trim()
+      if (!c) return false
+      if (c.includes('$$')) return false
+      const hasTexCommand = /\\[a-zA-Z]+/.test(c)
+      const hasMathStruct = /[\^_{}=<>+\-*/]/.test(c)
+      if (!hasTexCommand && !hasMathStruct) return false
+      // 提及型候选以中文标点/冒号收尾（如「定界）：\n\n」），公式内容不以此收尾
+      if (/[：:，。；、）》]$/.test(c) && !hasTexCommand) return false
+      if (/[：:，。；、）》]$/.test(c) && c.length < 12) return false
+      return true
+    }
+
+    // 判断一段候选 $...$ 内容是否是真正的行内公式（排除正文里的货币/价格/提及 $$ 的半边）：
+    // 须含公式信号或结构符号；纯中文短语（如「定界」）不算。
+    function isRealInlineMath(content) {
+      const c = content.trim()
+      if (!c) return false
+      if (c.includes('$')) return false
+      const hasTexCommand = /\\[a-zA-Z]+/.test(c)
+      const hasMathStruct = /[\^_{}=<>]/.test(c)
+      if (hasTexCommand || hasMathStruct) return true
+      // 无信号时仅当整串像单个变量/简单表达式（如 x、E）才算；含中文散句的不算
+      if (/[一-鿿]/.test(c)) return false
+      if (/^[A-Za-z0-9\s+\-*/().]+$/.test(c) && /[A-Za-z]/.test(c)) return true
+      return false
+    }
+
+    // 逐字扫描并抽取 $/$$ 公式。两遍处理：先块级 $$（跨行），再行内 $（同行）。
+    // 对每对候选先过 isReal*Math 信号校验，不过的当正文提及跳过、继续向后配对，
+    // 这样「用 $$ 定界）：\n\n$$ 真公式 $$」里提及的 $$ 不会和真公式起点误配。
+    function scanStashDollarMath(text, stash) {
+      let out = ''
+      let i = 0
+      const n = text.length
+      while (i < n) {
+        // 块级 $$…$$
+        if (text.startsWith('$$', i)) {
+          const close = text.indexOf('$$', i + 2)
+          if (close !== -1) {
+            const content = text.slice(i + 2, close)
+            if (isRealDisplayMath(content)) {
+              out += stash(text.slice(i, close + 2))
+              i = close + 2
+              continue
+            }
+            // 提及型：跳过这一个 $$，把它当普通文本输出后继续向后找真公式起点
+            out += '$$'
+            i += 2
+            continue
+          }
+          // 未闭合的 $$（流式半截）：整段尾巴原样保留，待闭合后再抽取
+          out += text.slice(i)
+          break
+        }
+        // 行内 $…$（同行，不跨 $$）
+        if (text[i] === '$') {
+          const close = text.indexOf('$', i + 1)
+          const newline = text.indexOf('\n', i + 1)
+          if (close !== -1 && (newline === -1 || close < newline)) {
+            const content = text.slice(i + 1, close)
+            // 排除把 $$ 的一半当行内起点：紧跟的 $ 已在块级分支处理，这里只处理单 $
+            if (!text.startsWith('$$', i) && isRealInlineMath(content)) {
+              out += stash(text.slice(i, close + 1))
+              i = close + 1
+              continue
+            }
+          }
+          out += text[i]
+          i += 1
+          continue
+        }
+        out += text[i]
+        i += 1
+      }
+      return out
+    }
+
+    function protectMath(text) {
+      const math = []
+      const stash = (raw) => {
+        const idx = math.length
+        math.push(raw)
+        return `${MATH_PLACEHOLDER_PREFIX}${idx}${MATH_PLACEHOLDER_SUFFIX}`
+      }
+      let out = text
+      // 先解包围栏里被误包起来的公式（模型偶尔把 $$...$$ 包进 ``` 代码块中，
+      // markdown-it 会当代码吞掉，表现为块级公式整段以纯文本出现）。
+      // 注意：只解包「整块即一条公式」的围栏，普通代码块不碰。
+      out = out.replace(/```[a-zA-Z0-9_-]*\s*\n\s*(\$\$[\s\S]*?\$\$)\s*\n?```/g, '$1')
+      // 再逐字扫描抽公式。不能用朴素正则 /\$\$[\s\S]*?\$\$/g：正文常提及定界符本身
+      // （如「独立成行公式示例（用 $$ 定界）：」里的 $$），朴素正则会把该 $$ 和后面
+      // 真块级公式的起始 $$ 误配成一对，把中间正文+真公式起点一起吞掉，表现为
+      // 真公式变纯文本、提及处被当 display 公式染红、后续说明段颜色错乱。
+      // 扫描规则（与 markdown-it-texmath 的 dollars 行为对齐，另加保护）：
+      //   - $$...$$：块级。起始 $$ 若含「空内容}($)」或紧跟的大意由后面决定——我们要求内容
+      //     双向非纯定界提及：内容两端 trim 后非空且不以 $ 开头/结尾；且不能把「用 $$ 定界」这种
+      //     单侧提及与后文闭合误配。策略：先找齐所有 $$ 位置，再按「$$ 成对、内容含 LaTeX 命令或
+      //     数学符号、且起始 $$ 前非中文动词提及型」过滤——更稳妥的是按段落/行首锚定：
+      //     块级公式通常独占一段（前后为空行）或以 $$ 开头。行内提及的 $$ 不在行首/行尾，
+      //     且其后紧跟中文标点/文字（定界）：）——内容含 CJK 标点收尾的判为提及不当公式。
+      // 实现：逐字扫描，遇到 $$ 时向后找下一个 $$；候选内容须满足：
+      //   1) trim 非空；2) 不含「$$」串扰（已由最近配对保证）；
+      //   3) 含至少一种公式信号：\命令、^、_、{、}、=、<、>、希腊/数学符号区，或单字母变量式；
+      //   4) 候选内容首尾不含 CJK 句读标点（：、。，；、））且不以纯中文短语结尾的「提及型」——
+      //      提及型如「 定界）：\n\n」或「...$$\n单独…」里跨段的候选会被信号规则挡下（无 \ 与数学符）。
+      // 若候选不满足 3/4，则该 $$ 视为正文提及，跳过它继续向后找下一对。
+      out = scanStashDollarMath(out, stash)
+      // 兼容 \(...\) 与 \[...\] 定界（模型偶尔输出这两种形式）
+      out = out.replace(/\\\([\s\S]*?\\\)/g, (m) => stash(m))
+      out = out.replace(/\\\[[\s\S]*?\\\]/g, (m) => stash(m))
+      return { text: out, math }
+    }
+    function restoreMath(html, math) {
+      if (!math.length) return html
+      let out = html
+      math.forEach((raw, idx) => {
+        const placeholder = `${MATH_PLACEHOLDER_PREFIX}${idx}${MATH_PLACEHOLDER_SUFFIX}`
+        // 占位符可能被 markdown-it 转义/拆到不同节点：同时兼容裸占位符与转义实体形态
+        out = out.split(placeholder).join(renderMathHtml(raw))
+        const escaped = placeholder.replace(/\uE000/g, '&#xe000;').replace(/\uE001/g, '&#xe001;')
+        if (escaped !== placeholder) out = out.split(escaped).join(renderMathHtml(raw))
+      })
+      return out
+    }
+    function renderMathHtml(raw) {
+      // 直接渲染单条公式：剥定界符后交给 KaTeX，完全绕开 markdown-it 的文本转义层——
+      // 此前经 markdown.render 时，公式里的反斜杠命令（\frac/\text 的 \）会被
+      // 当普通文本转义/切分，导致 KaTeX 收到的是被拆散的 \t+ext 而整条报红散字。
+      const isDisplay = /^\$\$[\s\S]*\$\$$/.test(raw.trim())
+        || /^\\\[[\s\S]*\\\]$/.test(raw.trim())
+      let tex = raw.trim()
+      if (tex.startsWith('$$')) tex = tex.slice(2)
+      else if (tex.startsWith('\\(')) tex = tex.slice(2)
+      else if (tex.startsWith('\\[')) tex = tex.slice(2)
+      else if (tex.startsWith('$')) tex = tex.slice(1)
+      if (tex.endsWith('$$')) tex = tex.slice(0, -2)
+      else if (tex.endsWith('\\)')) tex = tex.slice(0, -2)
+      else if (tex.endsWith('\\]')) tex = tex.slice(0, -2)
+      else if (tex.endsWith('$')) tex = tex.slice(0, -1)
+      tex = tex.trim()
+      try {
+        const html = katex.renderToString(tex, {
+          displayMode: isDisplay,
+          throwOnError: false,
+          strict: false,
+          output: 'htmlAndMathml',
+        })
+        return isDisplay
+          ? `<span class="katex-display">${html}</span>`
+          : html
+      } catch {
+        return raw
+      }
+    }
     
     // 定义 fence 插件
     const fencePlugins = {
@@ -185,13 +365,30 @@ export default {
         enhanceCodeBlocks()
       },
     )
-    
+
+    // 保护渲染：只要文本里出现公式定界符（包括流式半截未闭合）就走保护路径整段渲染，
+    // 把闭合公式抽成占位符、未闭合公式尾巴整段保留，避免 vue-markdown-stream 增量
+    // 切分把 \frac/\text 拆散或把块级公式吞进代码块。无任何定界符时保持原流式路径不变。
+    const protectedState = computed(() => protectMath(props.content || ''))
+    const useProtectedRender = computed(() =>
+      protectedState.value.math.length > 0 || /\$|\\\(|\\\[/.test(props.content || ''))
+    const protectedHtml = computed(() => {
+      if (!useProtectedRender.value) return ''
+      const rendered = markdownNoMath.render(protectedState.value.text)
+      return restoreMath(rendered, protectedState.value.math)
+    })
+    watch(protectedHtml, () => {
+      enhanceCodeBlocks()
+    })
+
     return {
       markdownRenderer,
       rootEl,
       markdown,
       plugins,
-      fencePlugins
+      fencePlugins,
+      useProtectedRender,
+      protectedHtml
     }
   }
 }

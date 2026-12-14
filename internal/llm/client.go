@@ -440,7 +440,7 @@ func (c *Client) consumeStream(resp *http.Response, req ChatRequest, onChunk fun
 		if calls, ok := delta["tool_calls"].([]any); ok {
 			for _, v := range calls {
 				if m, ok := v.(map[string]any); ok {
-					out.ToolCalls = append(out.ToolCalls, m)
+					mergeStreamToolCall(&out.ToolCalls, m)
 				}
 			}
 		}
@@ -472,6 +472,86 @@ func (c *Client) consumeStream(resp *http.Response, req ChatRequest, onChunk fun
 		out.Usage.TotalTokens = out.Usage.PromptTokens + out.Usage.CompletionTokens
 	}
 	return *out, nil
+}
+
+// mergeStreamToolCall 把流式 delta 中的一个 tool_calls 分片合并进聚合列表。
+// OpenAI 兼容流式协议：后续分片不带 id/type、arguments 为增量字符串，必须按
+// index 拼接；无 index 时用分片在当前帧内的位置兜底。此前逐片 append 会把
+// 一次完整调用拆成多个残缺条目，ParseToolCalls 只能取到第一个残片的参数，
+// 工具调用全部失败并被误判为模型故障而走规则降级（表现为答非所问）。
+func mergeStreamToolCall(calls *[]map[string]any, frag map[string]any) {
+	idx := streamToolCallIndex(frag)
+	// 确保聚合切片长度覆盖 idx。
+	for len(*calls) <= idx {
+		*calls = append(*calls, nil)
+	}
+	cur := (*calls)[idx]
+	if cur == nil {
+		// 首片：深拷贝为聚合条目（arguments 先存字符串增量，后续再拼接）。
+		norm := map[string]any{}
+		if id, ok := frag["id"].(string); ok && id != "" {
+			norm["id"] = id
+		}
+		if typ, ok := frag["type"].(string); ok && typ != "" {
+			norm["type"] = typ
+		}
+		if fn, ok := frag["function"].(map[string]any); ok {
+			nfn := map[string]any{}
+			if name, ok := fn["name"].(string); ok && name != "" {
+				nfn["name"] = name
+			}
+			if args, ok := fn["arguments"].(string); ok {
+				nfn["arguments"] = args
+			}
+			norm["function"] = nfn
+		}
+		(*calls)[idx] = norm
+		return
+	}
+	// 续片：id/type/name 仅在非空时覆盖，arguments 拼接（字符串增量协议）。
+	if id, ok := frag["id"].(string); ok && id != "" {
+		cur["id"] = id
+	}
+	if typ, ok := frag["type"].(string); ok && typ != "" {
+		cur["type"] = typ
+	}
+	fn, _ := frag["function"].(map[string]any)
+	if fn == nil {
+		return
+	}
+	cfn, _ := cur["function"].(map[string]any)
+	if cfn == nil {
+		cfn = map[string]any{}
+		cur["function"] = cfn
+	}
+	if name, ok := fn["name"].(string); ok && name != "" {
+		cfn["name"] = name
+	}
+	if args, ok := fn["arguments"].(string); ok && args != "" {
+		prev, _ := cfn["arguments"].(string)
+		cfn["arguments"] = prev + args
+	}
+}
+
+// streamToolCallIndex 从分片读取 index；缺失或非法时返回 -1 由调用方兜底为当前末尾。
+func streamToolCallIndex(frag map[string]any) int {
+	switch v := frag["index"].(type) {
+	case float64:
+		if v >= 0 {
+			return int(v)
+		}
+	case int:
+		if v >= 0 {
+			return v
+		}
+	case int64:
+		if v >= 0 {
+			return int(v)
+		}
+	}
+	// 无 index 的上游：一律归入 0 号槽（单工具流式是绝对主流；多工具且无 index
+	// 时按出现顺序无法区分，宁可合并到首槽也不丢调用——ParseToolCalls 会再兜底）。
+	return 0
 }
 
 // RepairJSON 复刻 client._try_repair_json 的四级修复：

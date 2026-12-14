@@ -215,8 +215,8 @@ func (o *Orchestrator) Run(ctx context.Context, in RunInput) (RunOutcome, error)
 		ID:    contract.DeterministicID("ui", run.ID, "summary"),
 		Type:  contract.BlockText,
 		Title: "执行结果",
-		Props: map[string]any{"label": "执行结果"},
-		Data:  map[string]any{"text": summary},
+		Props: map[string]any{"format": "markdown"},
+		Data:  map[string]any{"content": summary},
 	}
 	raw, err := contract.Marshal(block)
 	if err != nil {
@@ -234,7 +234,11 @@ func (o *Orchestrator) Run(ctx context.Context, in RunInput) (RunOutcome, error)
 	if err := o.Tasks.Transition(ctx, &run, contract.TaskCompleted, "执行完成"); err != nil {
 		return outcome, err
 	}
-	_, _ = o.Tasks.Emit(ctx, run, contract.EventUIBlockEmitted, map[string]any{"blocks": 1}, EventDedupKey(run.ID, "ui_blocks"))
+	_, _ = o.Tasks.Emit(ctx, run, contract.EventUIBlockEmitted, map[string]any{
+		"session_id": run.SessionID, "task_run_id": run.ID,
+		"block_index": 0, "block_type": string(block.Type),
+		"block_data": contract.SerializeBlock(block), "id": block.ID,
+	}, EventDedupKey(run.ID, "ui_blocks"))
 	_, _ = o.Tasks.Emit(ctx, run, contract.EventTaskCompleted, map[string]any{"summary": summary}, EventDedupKey(run.ID, "completed"))
 	outcome.TaskRun = run
 	return outcome, nil

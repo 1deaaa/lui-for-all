@@ -39,79 +39,84 @@ function getTrendColor(trend?: string): string {
 </script>
 
 <template>
-  <el-card shadow="hover" class="metric-card">
-    <template #header v-if="block.title">
-      <span>{{ block.title }}</span>
-    </template>
-    
-    <div class="metrics-grid">
-      <div v-for="(metric, index) in block.metrics" :key="index" class="metric-item">
-        <div class="metric-label">{{ metric.label }}</div>
-        <div class="metric-value">
-          <span class="value">{{ metric.value }}</span>
-          <span v-if="metric.unit" class="unit">{{ metric.unit }}</span>
-          <el-icon
-            v-if="metric.trend"
-            :style="{ color: getTrendColor(metric.trend) }"
-            class="trend-icon"
-          >
-            <component :is="getTrendIcon(metric.trend)" />
-          </el-icon>
-        </div>
-        <div v-if="metric.trend_value" class="trend-value">
-          {{ metric.trend_value }}
-        </div>
-      </div>
-    </div>
-  </el-card>
+  <!-- 紧凑概览：执行概览为「接口调用/成功/失败」三项短指标，不再用全宽大卡片占满版面 -->
+  <div class="metric-card-compact">
+    <span v-if="block.title" class="metric-title">{{ block.title }}</span>
+    <span
+      v-for="(metric, index) in block.metrics"
+      :key="index"
+      class="metric-chip"
+    >
+      <span class="metric-label">{{ metric.label }}</span>
+      <span class="metric-value">
+        <span class="value">{{ metric.value }}</span>
+        <span v-if="metric.unit" class="unit">{{ metric.unit }}</span>
+        <el-icon
+          v-if="metric.trend"
+          :style="{ color: getTrendColor(metric.trend) }"
+          class="trend-icon"
+        >
+          <component :is="getTrendIcon(metric.trend)" />
+        </el-icon>
+      </span>
+      <span v-if="metric.trend_value" class="trend-value">{{ metric.trend_value }}</span>
+    </span>
+  </div>
 </template>
 
 <style scoped>
-.metric-card {
-  max-width: 100%;
+/* 紧凑概览：取代原全宽大卡片（24px 大数字 + 大留白），改为单行小字指标排 */
+.metric-card-compact {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 6px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
-.metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 20px;
+.metric-title {
+  font-weight: 600;
+  color: #374151;
 }
 
-.metric-item {
-  text-align: center;
+.metric-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
 }
 
 .metric-label {
   color: #909399;
-  font-size: 14px;
-  margin-bottom: 8px;
 }
 
 .metric-value {
-  display: flex;
+  display: inline-flex;
   align-items: baseline;
-  justify-content: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .value {
-  font-size: 24px;
-  font-weight: bold;
+  font-size: 14px;
+  font-weight: 700;
   color: #303133;
 }
 
 .unit {
-  font-size: 14px;
+  font-size: 12px;
   color: #909399;
 }
 
 .trend-icon {
-  margin-left: 4px;
+  margin-left: 2px;
 }
 
 .trend-value {
   font-size: 12px;
   color: #909399;
-  margin-top: 4px;
 }
 </style>

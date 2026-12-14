@@ -9,11 +9,27 @@ const emit = defineEmits<{
   action: [payload: { componentId: string; action: A2UIAction }]
 }>()
 
-const components = computed(() => props.block.components || [])
+// 后端组件字段为 {id, type, props}（见 contract.A2UIComponent），
+// 前端契约字段为 {component_id, component_type, props}，这里双兼容避免整块渲染为空白框。
+const components = computed(() => (props.block.components || []).map((c: any) => ({
+  ...c,
+  component_id: c.component_id ?? c.id ?? '',
+  component_type: c.component_type ?? c.type ?? '',
+})))
 
 function propString(component: A2UIComponent, key: string, fallback = ''): string {
   const value = component.props?.[key]
   return value === undefined || value === null ? fallback : String(value)
+}
+
+// 状态值双兼容：后端发 status(ok/warning/error)，契约示例用 value，两者都读；
+// 英文状态码转为本地化文案，避免页面直接显示 ok/warning。
+function statusText(component: A2UIComponent): string {
+  const raw = propString(component, 'status') || propString(component, 'value')
+  const map: Record<string, string> = {
+    ok: '正常', success: '成功', warning: '注意', error: '失败', failed: '失败', pending: '进行中', running: '进行中',
+  }
+  return map[raw.toLowerCase()] ?? raw
 }
 
 function headingTag(component: A2UIComponent): string {
@@ -87,7 +103,8 @@ async function handleAction(component: A2UIComponent, action: A2UIAction) {
 
       <div v-else-if="component.component_type === 'status'" class="a2ui-status" :data-tone="propString(component, 'tone', 'default')">
         <span>{{ propString(component, 'label') }}</span>
-        <strong>{{ propString(component, 'value') }}</strong>
+        <!-- 状态值双兼容：status 或 value，经本地化后展示 -->
+        <strong>{{ statusText(component) }}</strong>
       </div>
 
       <el-table v-else-if="component.component_type === 'table'" :data="rows(component)" size="small" class="a2ui-table">

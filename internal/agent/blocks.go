@@ -111,7 +111,7 @@ func GenerateUIBlocks(summary string, artifacts []contract.ExecutionArtifact, pe
 	add(contract.UIBlock{
 		ID: "exec_metrics", Type: contract.BlockMetric, Title: "执行概览",
 		Props: map[string]any{},
-		Data: map[string]any{"items": []any{
+		Data: map[string]any{"metrics": []any{
 			map[string]any{"label": "接口调用", "value": len(artifacts)},
 			map[string]any{"label": "成功", "value": success},
 			map[string]any{"label": "失败", "value": failed},
@@ -125,16 +125,34 @@ func GenerateUIBlocks(summary string, artifacts []contract.ExecutionArtifact, pe
 				"failure_kind": string(a.FailureKind), "duration_ms": a.DurationMs,
 			})
 		}
+		columns := []any{
+			map[string]any{"key": "route_id", "label": "接口"},
+			map[string]any{"key": "status", "label": "HTTP 状态"},
+			map[string]any{"key": "failure_kind", "label": "失败类型"},
+			map[string]any{"key": "duration_ms", "label": "耗时(ms)"},
+		}
 		add(contract.UIBlock{
 			ID: "exec_table", Type: contract.BlockTable, Title: "调用明细",
-			Props: map[string]any{"columns": []any{"route_id", "status", "failure_kind", "duration_ms"}},
-			Data:  map[string]any{"rows": rows},
+			Props: map[string]any{},
+			Data: map[string]any{
+				"columns":   columns,
+				"rows":      rows,
+				"total":     len(rows),
+				"page":      1,
+				"page_size": 10,
+			},
 		})
 		events := make([]any, 0, len(artifacts))
 		for _, a := range artifacts {
+			status := "completed"
+			if a.FailureKind != "" {
+				status = "failed"
+			}
 			events = append(events, map[string]any{
-				"title": a.RouteID, "time": a.CreatedAt.Format(time.RFC3339),
-				"status": fmt.Sprint(a.HTTPStatus),
+				"timestamp":   a.CreatedAt.Format(time.RFC3339),
+				"title":       a.RouteID,
+				"description": fmt.Sprintf("HTTP %d，耗时 %dms", a.HTTPStatus, a.DurationMs),
+				"status":      status,
 			})
 		}
 		add(contract.UIBlock{
@@ -148,12 +166,13 @@ func GenerateUIBlocks(summary string, artifacts []contract.ExecutionArtifact, pe
 			items = append(items, map[string]any{
 				"write_id": p.WriteID, "route_id": p.RouteID,
 				"method": p.Method, "path": p.Path, "safety_level": p.SafetyLevel,
+				"parameters": p.Parameters, "reasoning": p.Reasoning,
 			})
 		}
 		add(contract.UIBlock{
 			ID: "approval_confirm", Type: contract.BlockConfirm, Title: "等待审批",
 			Props: map[string]any{"message": "以下写操作需要人工确认"},
-			Data:  map[string]any{"items": items},
+			Data:  map[string]any{"items": items, "description": "以下写操作需要人工确认"},
 		})
 	}
 	// 受控 A2UI：只使用 6 类白名单组件，属性也必须在白名单内。

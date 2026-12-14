@@ -31,6 +31,39 @@ func (s *Server) llmHTTPClient() *http.Client {
 	return &http.Client{Timeout: 60 * time.Second}
 }
 
+// llmTestPayload 是探测 / 连通测试 / 测速共用的请求体。
+// 前后端契约（API_REFERENCE 的 TestPayload）使用 llm_* 前缀字段，
+// 同时兼容旧字段名 base_url / api_key / model_id，避免字段名不一致时
+// 后端静默忽略用户填的 Key、向上游发出无鉴权请求并误报 502。
+type llmTestPayload struct {
+	BaseURL   string `json:"llm_api_base"`
+	BaseURL2  string `json:"base_url"`
+	APIKey    string `json:"llm_api_key"`
+	APIKey2   string `json:"api_key"`
+	Model     string `json:"llm_model_id"`
+	Model2    string `json:"model_id"`
+	ExtraBody string `json:"llm_extra_body"`
+	Embedding bool   `json:"embedding"`
+	Plain     bool   `json:"use_plain_key"`
+}
+
+// normalized 归一化双字段：优先取 llm_* 前缀字段，空时回退旧字段名。
+func (p llmTestPayload) normalized() (baseURL, apiKey, model string) {
+	baseURL = p.BaseURL
+	if baseURL == "" {
+		baseURL = p.BaseURL2
+	}
+	apiKey = p.APIKey
+	if apiKey == "" {
+		apiKey = p.APIKey2
+	}
+	model = p.Model
+	if model == "" {
+		model = p.Model2
+	}
+	return baseURL, apiKey, model
+}
+
 func parseID(raw string) (int64, error) {
 	id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil || id <= 0 {
@@ -300,6 +333,46 @@ func (s *Server) llmUsageList(w http.ResponseWriter, _ *http.Request, mgr *match
 	writeJSON(w, http.StatusOK, map[string]any{"usage": out})
 }
 
+// managerSnapshot 是 GET /manager 的响应体，也是平台增删改、用途切换、探测同步
+// 成功后回传的统一快照。前端设置页以平台为管理单位：平台列表 + 平台下模型 + 用途绑定
+// 必须在一次响应里齐全，否则前端只能各自猜测并出现「选了平台却没有主模型」之类断裂。
+func (s *Server) managerSnapshot(mgr *matchbox.Manager) map[string]any {
+	platforms := mgr.Platforms(false, true)
+	models := map[string][]matchbox.Model{}
+	for _, p := range platforms {
+		list := mgr.Models(p.ID, false)
+		if list == nil {
+			list = []matchbox.Model{}
+		}
+		models[strconv.FormatInt(p.ID, 10)] = list
+	}
+	slots := mgr.UsageSlots(matchbox.SystemUserID)
+	var selectedPlatformID, selectedModelID int64
+	for _, slot := range slots {
+		if slot.UsageKey == llm.DefaultUsageKey {
+			selectedPlatformID = slot.PlatformID
+			selectedModelID = slot.ModelID
+			break
+		}
+	}
+	// 未绑定主模型时默认选中首个平台，便于前端直接展示该平台的模型列表。
+	if selectedPlatformID <= 0 && len(platforms) > 0 {
+		selectedPlatformID = platforms[0].ID
+	}
+	return map[string]any{
+		"platforms":            platforms,
+		"models":               models,
+		"usage_slots":          slots,
+		"selected_platform_id": selectedPlatformID,
+		"selected_model_id":    selectedModelID,
+		"agent_bindings":       mgr.AgentBindings(matchbox.SystemUserID),
+		"state":                mgr.State(),
+		"master_key":           mgr.MasterKeyStatus(),
+		"export_cfg_yaml":      mgr.BuildExportData(),
+		"export_key_yaml":      mgr.BuildKeyExportData(),
+	}
+}
+
 func (s *Server) llmManager(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager, name string) {
 	if name != "llm_manager" {
 		var body struct {
@@ -321,27 +394,18 @@ func (s *Server) llmManager(w http.ResponseWriter, r *http.Request, mgr *matchbo
 			return
 		}
 		if _, err := mgr.SaveSelection(matchbox.SystemUserID, key, body.UsageLabel, body.PlatformID, body.ModelID); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "detail": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"updated": true, "usage_key": key})
+		// 回传完整快照而非仅 updated，前端可直接刷新平台/模型/绑定三者，
+		// 不必再额外请求 GET /manager，也不会出现「已保存却界面未更新」。
+		snap := s.managerSnapshot(mgr)
+		snap["updated"] = true
+		snap["usage_key"] = key
+		writeJSON(w, http.StatusOK, snap)
 		return
 	}
-	platforms := mgr.Platforms(false, true)
-	models := map[string][]matchbox.Model{}
-	for _, p := range platforms {
-		models[strconv.FormatInt(p.ID, 10)] = mgr.Models(p.ID, false)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"platforms":       platforms,
-		"models":          models,
-		"usage_slots":     mgr.UsageSlots(matchbox.SystemUserID),
-		"agent_bindings":  mgr.AgentBindings(matchbox.SystemUserID),
-		"state":           mgr.State(),
-		"master_key":      mgr.MasterKeyStatus(),
-		"export_cfg_yaml": mgr.BuildExportData(),
-		"export_key_yaml": mgr.BuildKeyExportData(),
-	})
+	writeJSON(w, http.StatusOK, s.managerSnapshot(mgr))
 }
 
 func (s *Server) llmPlatformCreate(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager) {
@@ -356,10 +420,12 @@ func (s *Server) llmPlatformCreate(w http.ResponseWriter, r *http.Request, mgr *
 	}
 	p, err := mgr.AddPlatform(body.Name, body.BaseURL, body.APIKey)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"platform": p})
+	snap := s.managerSnapshot(mgr)
+	snap["platform"] = p
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) llmPlatformUpdate(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager) {
@@ -382,17 +448,19 @@ func (s *Server) llmPlatformUpdate(w http.ResponseWriter, r *http.Request, mgr *
 		Name: body.Name, BaseURL: body.BaseURL, RechargeURL: body.RechargeURL,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
 	if body.APIKey != nil {
 		if err := mgr.SetPlatformAPIKey(id, *body.APIKey); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "detail": err.Error()})
 			return
 		}
 		p, _ = mgr.GetPlatform(id)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"platform": p})
+	snap := s.managerSnapshot(mgr)
+	snap["platform"] = p
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) llmPlatformDelete(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager) {
@@ -402,10 +470,12 @@ func (s *Server) llmPlatformDelete(w http.ResponseWriter, r *http.Request, mgr *
 		return
 	}
 	if err := mgr.DisablePlatform(id); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	snap := s.managerSnapshot(mgr)
+	snap["deleted"] = true
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func decodeModelPayload(r *http.Request) (matchbox.Model, error) {
@@ -473,10 +543,12 @@ func (s *Server) llmModelCreate(w http.ResponseWriter, r *http.Request, mgr *mat
 	}
 	mod, err := mgr.AddModel(pid, in, true)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"model": mod})
+	snap := s.managerSnapshot(mgr)
+	snap["model"] = mod
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) llmModelUpdate(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager) {
@@ -492,10 +564,12 @@ func (s *Server) llmModelUpdate(w http.ResponseWriter, r *http.Request, mgr *mat
 	}
 	mod, err := mgr.UpdateModel(id, in)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"model": mod})
+	snap := s.managerSnapshot(mgr)
+	snap["model"] = mod
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) llmModelDelete(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager) {
@@ -505,10 +579,12 @@ func (s *Server) llmModelDelete(w http.ResponseWriter, r *http.Request, mgr *mat
 		return
 	}
 	if err := mgr.DisableModel(id); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	snap := s.managerSnapshot(mgr)
+	snap["deleted"] = true
+	writeJSON(w, http.StatusOK, snap)
 }
 
 // llmProbeAndSync 探测平台 /models 并增量创建模型（token 上限一并带入）。
@@ -526,7 +602,7 @@ func (s *Server) llmProbeAndSync(w http.ResponseWriter, r *http.Request, mgr *ma
 	key, _ := mgr.DecryptedPlatformKey(pid)
 	models, err := llm.ProbeModels(r.Context(), s.llmHTTPClient(), p.BaseURL, key, 8*time.Second)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
 	seeds := make([]matchbox.ModelSeed, 0, len(models))
@@ -543,11 +619,14 @@ func (s *Server) llmProbeAndSync(w http.ResponseWriter, r *http.Request, mgr *ma
 	}
 	created, err := mgr.SyncModels(pid, seeds)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
+	// 回传完整快照（含同步后的平台模型列表），前端无需再猜测选中模型。
+	snap := s.managerSnapshot(mgr)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"probed": len(models), "synced": len(created), "models": created,
+		"snapshot": snap,
+		"probed":   len(models), "synced": len(created), "created": len(created), "models": created,
 	})
 }
 
@@ -562,30 +641,29 @@ func defaultLLMConfig(mgr *matchbox.Manager) (string, string) {
 }
 
 func (s *Server) llmProbe(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager) {
-	var body struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
-		Plain   bool   `json:"use_plain_key"`
-	}
+	var body llmTestPayload
 	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if body.BaseURL == "" {
-		body.BaseURL, body.APIKey = defaultLLMConfig(mgr)
+	baseURL, apiKey, _ := body.normalized()
+	if baseURL == "" {
+		baseURL, apiKey = defaultLLMConfig(mgr)
 	}
-	if body.APIKey == "" && !body.Plain {
-		if key, ok := mgr.DecryptedPlatformKey(platformIDByURL(mgr, body.BaseURL)); ok {
-			body.APIKey = key
+	if apiKey == "" && !body.Plain {
+		if key, ok := mgr.DecryptedPlatformKey(platformIDByURL(mgr, baseURL)); ok {
+			apiKey = key
 		}
 	}
-	if body.BaseURL == "" {
+	if baseURL == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"models": []any{}, "count": 0, "detail": "尚未配置任何平台"})
 		return
 	}
-	models, err := llm.ProbeModels(r.Context(), s.llmHTTPClient(), body.BaseURL, body.APIKey, 8*time.Second)
+	models, err := llm.ProbeModels(r.Context(), s.llmHTTPClient(), baseURL, apiKey, 8*time.Second)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		// 保留 502 状态码兼容既有前端拦截逻辑，但必须同时回 detail，
+		// 否则前端只会显示「Request failed with status code 502」而看不到真实原因。
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "detail": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": models, "count": len(models)})
@@ -601,35 +679,31 @@ func platformIDByURL(mgr *matchbox.Manager, base string) int64 {
 }
 
 func (s *Server) llmTest(w http.ResponseWriter, r *http.Request, mgr *matchbox.Manager) {
-	var body struct {
-		BaseURL   string `json:"base_url"`
-		APIKey    string `json:"api_key"`
-		Model     string `json:"model_id"`
-		Embedding bool   `json:"embedding"`
-	}
+	var body llmTestPayload
 	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if body.BaseURL == "" {
-		body.BaseURL, body.APIKey = defaultLLMConfig(mgr)
+	baseURL, apiKey, model := body.normalized()
+	if baseURL == "" {
+		baseURL, apiKey = defaultLLMConfig(mgr)
 	}
-	if body.APIKey == "" {
-		if key, ok := mgr.DecryptedPlatformKey(platformIDByURL(mgr, body.BaseURL)); ok {
-			body.APIKey = key
+	if apiKey == "" && !body.Plain {
+		if key, ok := mgr.DecryptedPlatformKey(platformIDByURL(mgr, baseURL)); ok {
+			apiKey = key
 		}
 	}
-	if body.Model == "" {
+	if model == "" {
 		if resolved, err := mgr.Resolve(matchbox.SystemUserID, llm.DefaultUsageKey, 0, 0); err == nil {
-			body.BaseURL, body.APIKey, body.Model = resolved.BaseURL, resolved.APIKey, resolved.Model.ModelName
+			baseURL, apiKey, model = resolved.BaseURL, resolved.APIKey, resolved.Model.ModelName
 		}
 	}
-	if body.BaseURL == "" || body.Model == "" {
+	if baseURL == "" || model == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": "尚未配置可测试的模型"})
 		return
 	}
 	if body.Embedding {
-		res, err := llm.TestEmbedding(r.Context(), s.llmHTTPClient(), body.BaseURL, body.APIKey, body.Model)
+		res, err := llm.TestEmbedding(r.Context(), s.llmHTTPClient(), baseURL, apiKey, model)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": err.Error(), "result": res})
 			return
@@ -637,7 +711,7 @@ func (s *Server) llmTest(w http.ResponseWriter, r *http.Request, mgr *matchbox.M
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 		return
 	}
-	res, err := llm.TestChat(r.Context(), s.llmHTTPClient(), body.BaseURL, body.APIKey, body.Model)
+	res, err := llm.TestChat(r.Context(), s.llmHTTPClient(), baseURL, apiKey, model)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": err.Error(), "result": res})
 		return
@@ -651,27 +725,24 @@ func (s *Server) llmSpeedTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "LLM 配置中心未初始化"})
 		return
 	}
-	var body struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
-		Model   string `json:"model_id"`
-	}
+	var body llmTestPayload
 	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if body.BaseURL == "" {
-		body.BaseURL, body.APIKey = defaultLLMConfig(s.Matchbox)
+	baseURL, apiKey, model := body.normalized()
+	if baseURL == "" {
+		baseURL, apiKey = defaultLLMConfig(s.Matchbox)
 	}
-	if body.APIKey == "" {
-		if key, ok := s.Matchbox.DecryptedPlatformKey(platformIDByURL(s.Matchbox, body.BaseURL)); ok {
-			body.APIKey = key
+	if apiKey == "" && !body.Plain {
+		if key, ok := s.Matchbox.DecryptedPlatformKey(platformIDByURL(s.Matchbox, baseURL)); ok {
+			apiKey = key
 		}
 	}
-	if body.Model == "" {
+	if model == "" {
 		resolved, err := s.Matchbox.Resolve(matchbox.SystemUserID, llm.DefaultUsageKey, 0, 0)
 		if err == nil {
-			body.BaseURL, body.APIKey, body.Model = resolved.BaseURL, resolved.APIKey, resolved.Model.ModelName
+			baseURL, apiKey, model = resolved.BaseURL, resolved.APIKey, resolved.Model.ModelName
 		}
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -688,7 +759,7 @@ func (s *Server) llmSpeedTest(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	firstSent := false
-	_, err := llm.SpeedTest(r.Context(), s.llmHTTPClient(), body.BaseURL, body.APIKey, body.Model, func(sample llm.SpeedSample) {
+	_, err := llm.SpeedTest(r.Context(), s.llmHTTPClient(), baseURL, apiKey, model, func(sample llm.SpeedSample) {
 		frame := map[string]any{
 			"type": sample.Phase, "elapsed_ms": sample.ElapsedMS,
 			"first_token_ms": sample.FirstTokenMS, "total_tokens": sample.TotalTokens,

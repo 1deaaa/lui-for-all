@@ -386,7 +386,7 @@ func (f *Facade) emit(ctx context.Context, req ExecutionRequest, typ contract.Ev
 		ProjectID:    req.ProjectID,
 		SessionID:    req.SessionID,
 		Type:         typ,
-		Payload:      redact.Map(payload),
+		Payload:      redact.MapEvent(payload),
 		ActorType:    "system",
 		ActorID:      "",
 		EvidenceRefs: []any{},

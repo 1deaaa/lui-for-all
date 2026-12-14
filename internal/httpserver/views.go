@@ -88,7 +88,7 @@ func taskRunView(run contract.TaskRun) map[string]any {
 		"user_message": run.UserMessage, "normalized_intent": run.NormalizedIntent,
 		"status": run.Status, "plan": run.Plan,
 		"execution_artifacts": run.Artifacts, "summary_text": run.Summary,
-		"ui_blocks": run.UIBlocks, "error": run.Error, "trace_id": run.TraceID,
+		"ui_blocks": contract.SerializeBlocks(run.UIBlocks), "error": run.Error, "trace_id": run.TraceID,
 		"thread_id": run.ThreadID, "checkpoint_id": run.CheckpointID,
 		"created_at":   run.CreatedAt.Format("2006-01-02T15:04:05"),
 		"updated_at":   run.UpdatedAt.Format("2006-01-02T15:04:05"),

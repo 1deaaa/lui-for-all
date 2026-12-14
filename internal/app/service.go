@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"lui-for-all/backend/internal/agent"
 	"lui-for-all/backend/internal/build"
@@ -429,14 +430,49 @@ func (s *Service) writeAssistantMessage(ctx context.Context, sessionID, taskRunI
 	if content == "" {
 		return
 	}
+	metadata := map[string]any{
+		"need_approval": outcome.NeedApproval,
+	}
+	// 思考内容落账恢复：从已持久化的 thought_emitted 事件按序聚合 token 片段，
+	// 写入 metadata.thought。前端 loadSession/fetchMessages 据此恢复思考面板，
+	// 否则刷新或切换会话后思考内容永久消失（此前只写 need_approval）。
+	if thought := s.collectThought(ctx, taskRunID); thought != "" {
+		metadata["thought"] = thought
+	}
 	_ = s.Store.PutMessage(ctx, store.Message{
 		ID: contract.NewID(), SessionID: sessionID, Role: "assistant",
 		Content: content, TaskRunID: taskRunID,
-		Metadata: map[string]any{
-			"need_approval": outcome.NeedApproval,
-		},
+		Metadata:  metadata,
 		CreatedAt: s.Clock.Now(),
 	})
+}
+
+// collectThought 按事件顺序聚合本轮任务的思考片段（token 字段优先，兼容历史 text 字段）。
+// 只读已落账事件，不额外产生新的事件或副作用；读不到时返回空串（思考面板不显示即不回退）。
+// 历史上被脱敏误杀落账的纯 ***REDACTED*** 残片直接丢弃，避免旧脏数据再拼进思考面板。
+func (s *Service) collectThought(ctx context.Context, taskRunID string) string {
+	if s.Store == nil || taskRunID == "" {
+		return ""
+	}
+	events, err := s.Store.ListEvents(ctx, taskRunID, 0)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, e := range events {
+		if e.Type != contract.EventThoughtEmitted {
+			continue
+		}
+		token, _ := e.Payload["token"].(string)
+		if token == "" {
+			token, _ = e.Payload["text"].(string)
+		}
+		if token == "***REDACTED***" {
+			continue
+		}
+		b.WriteString(token)
+	}
+	return b.String()
 }
 
 // DecideApproval 处理唯一审批协议并在批准后从持久化状态恢复任务。

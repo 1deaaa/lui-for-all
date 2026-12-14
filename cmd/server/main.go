@@ -171,7 +171,8 @@ func serve() error {
 		_, _ = facade.AppendEvent(ctx, contract.TaskEvent{
 			TaskRunID: meta.TaskRunID, SessionID: meta.SessionID,
 			ProjectID: meta.ProjectID, TraceID: meta.TraceID,
-			Type: typ, Payload: redact.Map(payload),
+			// 事件载荷走 MapEvent（透传 token 分片与信封标识），通用 Map 是目标系统响应的严格策略。
+			Type: typ, Payload: redact.MapEvent(payload),
 			DedupKey:   contract.DeterministicID("agent-event", meta.TaskRunID, string(typ), string(canonical)),
 			OccurredAt: time.Now().UTC(),
 		})

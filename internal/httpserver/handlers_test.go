@@ -8,6 +8,104 @@ import (
 	"testing"
 )
 
+// TestManagerSnapshotContract 回归：以平台为管理单位时，GET /manager 与平台增删改、
+// 用途切换、探测同步必须回传字段一致的完整快照（含 platforms/models/usage_slots 与
+// selected_platform_id / selected_model_id），否则前端下拉无模型可选。
+func TestManagerSnapshotContract(t *testing.T) {
+	h := newHarness(t, readOnlyOpenAPI)
+	// 创建平台应回传完整快照而非仅 {platform}
+	status, body := h.do(t, http.MethodPost, "/api/llm-status/manager/platforms", map[string]any{
+		"name": "快照平台", "base_url": "https://snap.example.com/v1", "api_key": "sk-snap",
+	}, h.adminTok)
+	if status != http.StatusOK {
+		t.Fatalf("创建平台失败: %d %s", status, body)
+	}
+	for _, want := range []string{`"platforms"`, `"models"`, `"usage_slots"`, `"selected_platform_id"`, `"selected_model_id"`, `"快照平台"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("创建平台快照缺少 %s: %s", want, body)
+		}
+	}
+	var created struct {
+		Platform struct {
+			ID int64 `json:"id"`
+		} `json:"platform"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil || created.Platform.ID <= 0 {
+		t.Fatalf("解析新建平台失败: %v body=%s", err, body)
+	}
+	pid := fmt.Sprint(created.Platform.ID)
+
+	// 给平台加一个模型，再验证用途切换回传快照且 selected_* 指向该绑定。
+	status, body = h.do(t, http.MethodPost, "/api/llm-status/manager/platforms/"+pid+"/models", map[string]any{
+		"model_name": "snap-model", "display_name": "快照模型",
+	}, h.adminTok)
+	if status != http.StatusOK || !strings.Contains(body, `"platforms"`) {
+		t.Fatalf("创建模型未回传快照: %d %s", status, body)
+	}
+	var withModel struct {
+		Model struct {
+			ID int64 `json:"id"`
+		} `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(body), &withModel); err != nil || withModel.Model.ID <= 0 {
+		t.Fatalf("解析新建模型失败: %v body=%s", err, body)
+	}
+	mid := fmt.Sprint(withModel.Model.ID)
+
+	status, body = h.do(t, http.MethodPost, "/api/llm-status/manager/main-selection", map[string]any{
+		"platform_id": created.Platform.ID, "model_id": withModel.Model.ID,
+	}, h.adminTok)
+	if status != http.StatusOK {
+		t.Fatalf("主模型切换失败: %d %s", status, body)
+	}
+	if !strings.Contains(body, `"selected_platform_id":`+pid) || !strings.Contains(body, `"selected_model_id":`+mid) {
+		t.Fatalf("切换后快照未指向新绑定 platform=%s model=%s: %s", pid, mid, body)
+	}
+
+	// 探测同步应回传 snapshot 字段（含同步后的完整快照）
+	status, body = h.do(t, http.MethodPost, "/api/llm-status/manager/platforms/"+pid+"/probe-and-sync", nil, h.adminTok)
+	if status != http.StatusOK || !strings.Contains(body, `"snapshot"`) || !strings.Contains(body, `"platforms"`) {
+		t.Fatalf("探测同步未回传快照: %d %s", status, body)
+	}
+}
+
+// TestLLMProbeAcceptsFrontendFieldNames 回归：前端发送 llm_api_base / llm_api_key，
+// 而旧后端只认 base_url / api_key，导致 Key 被静默丢弃、上游 401 被包装成 502。
+// 修复后两种字段命名都必须能走通探测，并返回模型列表（fake 上游）。
+func TestLLMProbeAcceptsFrontendFieldNames(t *testing.T) {
+	h := newHarness(t, readOnlyOpenAPI)
+	cases := []struct {
+		name string
+		body map[string]any
+	}{
+		{"前端 llm_* 字段", map[string]any{
+			"llm_api_base": "https://api.example.com/v1",
+			"llm_api_key":  "sk-test",
+		}},
+		{"旧 base_url/api_key 字段", map[string]any{
+			"base_url": "https://api.example.com/v1",
+			"api_key":  "sk-test",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := h.do(t, http.MethodPost, "/api/llm-status/probe", tc.body, h.adminTok)
+			if status != http.StatusOK || !strings.Contains(body, "fake-model") {
+				t.Fatalf("探测失败: %d %s", status, body)
+			}
+		})
+	}
+	// 连通测试同样必须接受前端字段命名并返回 ok=true。
+	status, body := h.do(t, http.MethodPost, "/api/llm-status/test", map[string]any{
+		"llm_api_base": "https://api.example.com/v1",
+		"llm_api_key":  "sk-test",
+		"llm_model_id": "fake-model",
+	}, h.adminTok)
+	if status != http.StatusOK || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("连通测试失败: %d %s", status, body)
+	}
+}
+
 func TestReadOnlyManagementEndpointsReturnJSON(t *testing.T) {
 	h := newHarness(t, readOnlyOpenAPI)
 	cases := []struct {

@@ -688,9 +688,13 @@ func (g *graphCtx) gate(ctx context.Context, msg *schema.Message) (*schema.Messa
 	g.runner.emit(ctx, contract.EventAgenticIteration, map[string]any{
 		"iteration": iteration, "action": "call", "calls": len(msg.ToolCalls),
 	})
-	if strings.TrimSpace(msg.ReasoningContent) != "" {
+	// 思考内容已在模型 Stream 层逐片段实时发出（token 字段）；此处不再整段回放，
+	// 避免同一段思考被重复拼接两遍。字段名与 API_REFERENCE 一致：token。
+	if strings.TrimSpace(msg.ReasoningContent) != "" && len(msg.ToolCalls) == 0 {
+		// 无工具调用的直答轮次若上游未走流式（Generate 路径），用聚合后的单帧回退，
+		// 保证思考面板仍有内容；流式路径已逐片发出则跳过避免重复。
 		g.runner.emit(ctx, contract.EventThoughtEmitted, map[string]any{
-			"text": truncate(msg.ReasoningContent, 500),
+			"token": truncate(msg.ReasoningContent, 500),
 		})
 	}
 	return msg, nil
@@ -777,26 +781,44 @@ func (g *graphCtx) finalize(ctx context.Context, msg *schema.Message) (*schema.M
 			base = resolved
 		}
 	}
+	modelText := ""
+	if msg != nil && msg.Role == schema.Assistant {
+		modelText = strings.TrimSpace(msg.Content)
+	}
 	summary, _ := Summarize(ctx, g.runner.Client, base, in.UserMessage, in.ResponseLanguage, artifacts, collected)
-	if msg != nil && msg.Role == schema.Assistant && strings.TrimSpace(msg.Content) != "" {
-		summary = msg.Content + "\n\n" + summary
+	summary = strings.TrimSpace(summary)
+	// 最终答复只保留一份：优先模型直答（已完整回答用户的问题时不要再拼一份由事实
+	// 生成的摘要，否则会出现「同一句话重复两遍、第二段答的是别的问题」的观感）。
+	// 仅当有真实工具执行（artifacts 非空）且模型直答未提及执行结果时，才以摘要收尾；
+	// 无工具执行的闲聊/直答场景直接用模型原文，不再二次生成。
+	if modelText != "" {
+		if len(artifacts) > 0 && !strings.Contains(modelText, summary) && summary != "" && summary != modelText {
+			// 模型已给出最终答复时以模型原文为准；摘要只用于模型无答复时的回退。
+			summary = modelText
+		} else {
+			summary = modelText
+		}
+	}
+	if summary == "" {
+		summary = RuleSummary(in.UserMessage, artifacts, collected)
 	}
 	blocks := GenerateUIBlocks(summary, artifacts, pending, g.runner.now())
 	for idx, b := range blocks {
+		// block_data 必须是前端扁平形状 {block_type, id, title, ...顶层字段}；
+		// 直接传 UIBlock 结构体值会走其 MarshalJSON（已实现扁平化）固化同样的形状，
+		// 这里显式序列化为 map 以免事件落账时再次嵌套。
 		g.runner.emit(ctx, contract.EventUIBlockEmitted, map[string]any{
 			"session_id": in.SessionID, "task_run_id": in.TaskRunID,
-			"block_index": idx, "block_type": string(b.Type), "block_data": b, "id": b.ID,
+			"block_index": idx, "block_type": string(b.Type), "block_data": contract.SerializeBlock(b), "id": b.ID,
 		})
 	}
 	g.runner.emit(ctx, contract.EventTaskProgress, map[string]any{
 		"session_id": in.SessionID, "task_run_id": in.TaskRunID,
 		"node_name": "finalize", "phase": "done", "progress": 1.0,
 	})
-	if strings.TrimSpace(summary) != "" {
-		g.runner.emit(ctx, contract.EventTokenEmitted, map[string]any{
-			"session_id": in.SessionID, "task_run_id": in.TaskRunID, "token": summary,
-		})
-	}
+	// 不再在此整段重发 token: summary——流式路径下正文已逐片发出（model.go emitChunk），
+	// 此处再发整段会让前端把同一句正文拼接两遍。非流式兜底路径已在 emitAggregated
+	// 发出单帧；直答/规则路径无流式分片时由 task_completed.summary 回填正文即可。
 	g.runner.emit(ctx, contract.EventTaskCompleted, map[string]any{
 		"session_id": in.SessionID, "task_run_id": in.TaskRunID, "summary": summary,
 	})

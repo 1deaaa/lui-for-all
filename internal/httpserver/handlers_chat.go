@@ -504,15 +504,40 @@ func (s *Server) sessionsEventsStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if taskRunID != "" {
+	// 连接时的历史回放分两类：
+	//   - 显式回放（once=1 或带 Last-Event-ID 断线恢复）：从游标续推历史事件（兼容层测试口径）；
+	//   - 页面真流式首连（带 task_run_id 且无游标、非 once）：绝不整批回放已落账历史——
+	//     同步发送完成后连入时整批回放正是「AI 处理中→一次性弹出全部结果」的根源，
+	//     这里以当前最大 seq 为游标，只推连接之后增量到达的新事件。
+	after := lastEventSeq(r)
+	explicitTaskRun := r.URL.Query().Get("task_run_id") != ""
+	if taskRunID != "" && (after > 0 || r.URL.Query().Get("once") == "1" || !explicitTaskRun) {
 		_ = writer.Replay(r.Context(), s.App.Store, taskRunID, r.Header.Get("Last-Event-ID"))
+		if events, err := s.App.TaskEvents(r.Context(), taskRunID, after); err == nil {
+			for _, e := range events {
+				if e.Seq > after {
+					after = e.Seq
+				}
+			}
+		}
 	}
 	if r.URL.Query().Get("once") == "1" {
 		return
 	}
 	if taskRunID != "" {
 		// 执行中的任务：按 seq 增量推送新落账事件，终态后退出（不再只发心跳）。
-		s.streamLive(r.Context(), writer, taskRunID, lastEventSeq(r))
+		if after == 0 && explicitTaskRun {
+			// 页面真流式首连且无游标：跳过已落账历史，只推连入之后的新事件，
+			// 避免「连接瞬间整批弹出」。断线恢复（after>0）已在上方回放并推进游标，不走此处。
+			if events, err := s.App.TaskEvents(r.Context(), taskRunID, 0); err == nil {
+				for _, e := range events {
+					if e.Seq > after {
+						after = e.Seq
+					}
+				}
+			}
+		}
+		s.streamLive(r.Context(), writer, taskRunID, after)
 		return
 	}
 	writer.Heartbeat(r.Context(), 15*time.Second)

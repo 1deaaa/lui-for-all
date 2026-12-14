@@ -83,6 +83,26 @@ func TestChatRetryUsageAndStructuredGenericMethod(t *testing.T) {
 	}
 }
 
+// 回归：reasoning_details 数组形态（OpenRouter）与嵌套 {text} 形态必须能抽出思考文本，
+// 此前只认字符串字段导致这些网关的思考分片被全部丢弃、前端思考面板空白。
+func TestExtractDeltaReasoningCompositeForms(t *testing.T) {
+	cases := []struct {
+		name  string
+		delta map[string]any
+		want  string
+	}{
+		{"数组 reasoning_details", map[string]any{"reasoning_details": []any{map[string]any{"type": "reasoning.text", "text": "在想"}}}, "在想"},
+		{"嵌套 reasoning 对象", map[string]any{"reasoning": map[string]any{"text": "推理中"}}, "推理中"},
+		{"多段拼接", map[string]any{"reasoning_details": []any{map[string]any{"text": "甲"}, map[string]any{"text": "乙"}}}, "甲乙"},
+		{"空载荷不编造", map[string]any{"reasoning_details": []any{map[string]any{"type": "reasoning.encrypted", "data": "x"}}}, ""},
+	}
+	for _, c := range cases {
+		if got := llm.ExtractDeltaReasoning(c.delta); got != c.want {
+			t.Errorf("%s: got %q want %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestStreamReasoningUsageAndOnUsageFailure(t *testing.T) {
 	srv, _ := chatServer(t, false)
 	client := llm.NewClient()
@@ -118,6 +138,44 @@ func TestStreamReasoningUsageAndOnUsageFailure(t *testing.T) {
 	}
 	if failure.Success {
 		t.Fatal("失败调用不应记为成功")
+	}
+}
+
+// 回归：流式工具调用的 arguments 是分片增量，必须按 index 聚合拼接；
+// 此前逐片 append 成多个残缺条目、且流式丢弃 delta.id，导致 ParseToolCalls
+// 把残缺 JSON 当参数、工具调用全部失败，最终答非所问（规则降级兜底）。
+func TestStreamToolCallsAggregation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		frames := []string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_items","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"get_users","arguments":"{}"}}]}}]}`,
+			`data: {"choices":[{"finish_reason":"tool_calls","delta":{}}]}`,
+			`data: [DONE]`,
+		}
+		for _, f := range frames {
+			_, _ = io.WriteString(w, f+"\n\n")
+		}
+	}))
+	defer srv.Close()
+	client := llm.NewClient()
+	client.HTTP = srv.Client()
+	base := llm.ChatRequest{BaseURL: srv.URL + "/v1", Model: "m-1", Messages: []llm.Message{{Role: "user", Content: "查一下"}}}
+	res, err := client.Stream(context.Background(), base, func(llm.ReasoningChunk) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := llm.ParseToolCalls(res.ToolCalls)
+	if len(calls) != 2 {
+		t.Fatalf("流式工具调用应聚合为 2 个，实际 %d: %+v", len(calls), res.ToolCalls)
+	}
+	if calls[0].Name != "get_items" || calls[0].Arguments != `{"q":"x"}` {
+		t.Fatalf("首个工具调用聚合错误: %+v", calls[0])
+	}
+	if calls[1].Name != "get_users" || calls[1].Arguments != "{}" {
+		t.Fatalf("第二个工具调用聚合错误: %+v", calls[1])
 	}
 }
 

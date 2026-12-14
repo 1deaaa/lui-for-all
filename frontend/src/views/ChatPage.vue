@@ -519,9 +519,9 @@ function getProjectStatusLabel(status: string): string {
         </div>
       </div>
 
-      <!-- 运行时进度条 -->
+      <!-- 运行时进度条（终态后由 store 的 progressDismissed 自动收起，不再永久滞留空白条） -->
       <div
-        v-if="sessionStore.isStreaming || sessionStore.runtimeEvents.length > 0"
+        v-if="!sessionStore.progressDismissed && (sessionStore.isStreaming || sessionStore.runtimeEvents.length > 0)"
         class="runtime-bar"
       >
         <div class="runtime-bar-summary" @click="runtimeExpanded = !runtimeExpanded">

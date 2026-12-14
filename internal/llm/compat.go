@@ -242,15 +242,51 @@ func ExtractVisibleText(s string) string {
 }
 
 // ExtractDeltaReasoning 从非标 delta 字段（reasoning_content / reasoning / think / thinking）抽取思维链。
+// reasoning_details 在部分网关（OpenRouter 形态）是数组 [{type:"reasoning.text", text:"…"}]，
+// reasoning 在个别网关是 {text:"…"} 或 [{text:"…"}]；这些形态此前全部被当作非字符串丢弃，
+// 表现为「模型在思考但前端思考面板永远空白」。这里统一递归抽取 text 字段拼接。
 func ExtractDeltaReasoning(delta map[string]any) string {
 	for _, k := range []string{"reasoning_content", "reasoning", "think", "thinking", "reasoning_details"} {
-		if v, ok := delta[k]; ok {
-			if s, ok := v.(string); ok && s != "" {
-				return s
-			}
+		v, ok := delta[k]
+		if !ok {
+			continue
+		}
+		if s, ok := v.(string); ok && s != "" {
+			return s
+		}
+		if text := extractReasoningTextValue(v); text != "" {
+			return text
 		}
 	}
 	return ""
+}
+
+// extractReasoningTextValue 从任意形态的推理载荷中递归拼接 text 字段。
+// 覆盖：{text:...}、[{text:...}, ...]、{summary:[{text:...}]} 等常见嵌套；
+// 找不到 text 时返回空串，绝不凭空编造内容。
+func extractReasoningTextValue(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []any:
+		var b strings.Builder
+		for _, item := range x {
+			b.WriteString(extractReasoningTextValue(item))
+		}
+		return b.String()
+	case map[string]any:
+		// 优先 text（OpenRouter reasoning.text），其次 summary/summary_text/content。
+		for _, key := range []string{"text", "summary", "summary_text", "content"} {
+			if raw, ok := x[key]; ok {
+				if s := extractReasoningTextValue(raw); s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	default:
+		return ""
+	}
 }
 
 // ---------------------------------------------------------------- token 分词

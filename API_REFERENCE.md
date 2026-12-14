@@ -2516,9 +2516,19 @@ Source: `internal/httpserver/handlers_llm.go`
 `GET /api/llm-status/manager`
 
 - **Auth**: Admin JWT
-- **Description**: Get a complete snapshot of all LLM platforms and models.
+- **Description**: Get a complete snapshot of all LLM platforms and models. Platforms are the management unit: every manager mutation endpoint below (`main-selection`, `usage-selection`, platform create/update/delete, model create/update/delete, `probe-and-sync`) returns this same snapshot shape so clients can refresh platform + model + binding state in one response.
 - **Request Body**: None
 - **Response**: `LLMManagerSnapshot`
+
+```json
+{
+  "platforms": [{ "id": 13, "name": "cmd", "base_url": "https://cmd.1dea.top/v1", "has_api_key": true, "model_count": 0 }],
+  "models": { "13": [{ "id": 42, "platform_id": 13, "model_name": "gpt-4o" }] },
+  "usage_slots": [{ "usage_key": "main", "selected_platform_id": 13, "selected_model_id": 42 }],
+  "selected_platform_id": 13,
+  "selected_model_id": 42
+}
+```
 
 #### 7.3.7 Set Main Model Selection
 
@@ -2648,12 +2658,14 @@ Source: `internal/httpserver/handlers_llm.go`
 
 - **Auth**: Admin JWT
 - **Description**: Use the provided API Key to probe the platform's available model list.
-- **Request Body**: `TestPayload`
+- **Request Body**: `TestPayload` (`llm_api_base` / `llm_api_key` preferred; legacy `base_url` / `api_key` also accepted). When `llm_api_key` is empty, the saved platform key matching the base URL is used.
 - **Response**:
 
 ```json
 { "models": ["gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo"] }
 ```
+
+On upstream failure the endpoint returns `502` with both `error` and `detail` set to the real reason (e.g. `鉴权失败：API Key 无效或权限不足`) so clients can display it instead of a bare status code.
 
 #### 7.3.17 Test Model Connection
 

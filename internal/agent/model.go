@@ -23,16 +23,63 @@ type chatModel struct {
 	onFailure func(ctx context.Context, in []*schema.Message) (*schema.Message, error)
 }
 
-// Generate 执行一次非流式补全，并把 tool_calls 归一化为 schema.Message。
-// 上游不可用（401/429/5xx/网络）时按服务端规则降级，不让整条用户请求失败。
+// Generate 执行一次补全，并把 tool_calls 归一化为 schema.Message。
+// 图以 Invoke 方式调用模型节点时 Eino 只走 Generate、不会调 Stream，因此
+// Generate 内部改走流式客户端并逐片段经 emit 转发为 thought_emitted /
+// token_emitted（字段名 token，与 API_REFERENCE/前端一致），聚合结果仍按
+// 非流式语义返回给图做工具决策——决策结果不变，只有观测通道实时打开。
+// 上游不支持流式时回退到一次非流式请求（仅当流式尚未发出任何片段时，避免重复计费）；
+// 仍失败则按服务端规则降级，不让整条请求失败。
 func (m *chatModel) Generate(ctx context.Context, in []*schema.Message, _ ...model.Option) (*schema.Message, error) {
-	res, err := m.chat(ctx, in)
+	res, emittedAny, err := m.chatStreamAggregated(ctx, in)
 	if err != nil {
+		if !emittedAny {
+			// 流式整体失败且未发出片段：非流式兜底一次，兼容不支持 stream 的网关。
+			if fallbackRes, ferr := m.chat(ctx, in); ferr == nil {
+				m.emitAggregated(ctx, fallbackRes)
+				return toSchemaMessage(fallbackRes), nil
+			}
+		}
 		return m.fallback(ctx, in, err)
 	}
 	return toSchemaMessage(res), nil
 }
 
+// chatStreamAggregated 以流式请求上游、边收边转发片段，最终返回聚合结果。
+// emittedAny 表示是否已向前端发出过至少一个片段（决定能否再做非流式兜底）。
+func (m *chatModel) chatStreamAggregated(ctx context.Context, in []*schema.Message) (llm.ChatResult, bool, error) {
+	req := m.base
+	req.Messages = toChatMessages(in)
+	if len(m.tools) > 0 {
+		specs, err := toolSpecs(m.tools)
+		if err != nil {
+			return llm.ChatResult{}, false, err
+		}
+		req.Tools = specs
+	}
+	emittedAny := false
+	res, err := m.client.Stream(ctx, req, func(chunk llm.ReasoningChunk) error {
+		if strings.TrimSpace(chunk.Text) == "" {
+			return nil
+		}
+		emittedAny = true
+		m.emitChunk(ctx, chunk)
+		return nil
+	})
+	// 部分中转网关会忽略 stream 参数并返回非流式 JSON：此时 consumeStream 读不到
+	// 任何 data 片段、聚合结果为空。识别这种情形并按非流式再请求一次完整结果，
+	// 否则工具调用会被全部丢弃（此前表现为「问什么都走规则链路」）。
+	if err == nil && !emittedAny && res.Content == "" && res.Reasoning == "" && len(res.ToolCalls) == 0 {
+		nonStream, nerr := m.client.Chat(ctx, req)
+		if nerr == nil && (nonStream.Content != "" || nonStream.Reasoning != "" || len(nonStream.ToolCalls) > 0) {
+			m.emitAggregated(ctx, nonStream)
+			return nonStream, true, nil
+		}
+	}
+	return res, emittedAny, err
+}
+
+// chat 执行一次普通非流式补全（流式兜底专用）。
 func (m *chatModel) chat(ctx context.Context, in []*schema.Message) (llm.ChatResult, error) {
 	req := m.base
 	req.Messages = toChatMessages(in)
@@ -44,6 +91,31 @@ func (m *chatModel) chat(ctx context.Context, in []*schema.Message) (llm.ChatRes
 		req.Tools = specs
 	}
 	return m.client.Chat(ctx, req)
+}
+
+// emitAggregated 把非流式聚合结果的思考/正文各以单帧发出（兜底时保证面板仍有内容）。
+func (m *chatModel) emitAggregated(ctx context.Context, res llm.ChatResult) {
+	if m.emit == nil {
+		return
+	}
+	if strings.TrimSpace(res.Reasoning) != "" {
+		m.emit(ctx, contract.EventThoughtEmitted, map[string]any{"token": res.Reasoning})
+	}
+	if strings.TrimSpace(res.Content) != "" {
+		m.emit(ctx, contract.EventTokenEmitted, map[string]any{"token": res.Content})
+	}
+}
+
+// emitChunk 把一个流式片段转发为观测事件（思考走 thought_emitted、正文走 token_emitted）。
+func (m *chatModel) emitChunk(ctx context.Context, chunk llm.ReasoningChunk) {
+	if m.emit == nil || strings.TrimSpace(chunk.Text) == "" {
+		return
+	}
+	if chunk.Kind == llm.ReasoningVisible {
+		m.emit(ctx, contract.EventTokenEmitted, map[string]any{"token": chunk.Text})
+	} else {
+		m.emit(ctx, contract.EventThoughtEmitted, map[string]any{"token": chunk.Text})
+	}
 }
 
 // fallback 把模型故障转成确定性规则决策，保证离线与配额耗尽场景可用。
@@ -59,7 +131,8 @@ func (m *chatModel) fallback(ctx context.Context, in []*schema.Message, cause er
 	return m.onFailure(ctx, in)
 }
 
-// Stream 以流式方式产出增量消息，最后追加一条带 tool_calls 的完整消息。
+// Stream 以流式方式产出增量消息；思考/可见文本片段同步经 emit 转发为
+// thought_emitted / token_emitted 事件，保证前端流式思考面板实时更新（字段名 token）。
 // Eino 的 StreamReader 由框架负责关闭，发送端必须在返回前 Close。
 func (m *chatModel) Stream(ctx context.Context, in []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	req := m.base
@@ -78,6 +151,8 @@ func (m *chatModel) Stream(ctx context.Context, in []*schema.Message, _ ...model
 			if strings.TrimSpace(chunk.Text) == "" {
 				return nil
 			}
+			// 与 Generate 共用同一转发：图可能走 Stream 也可能走 Generate，两条路径都实时出帧。
+			m.emitChunk(ctx, chunk)
 			msg := &schema.Message{Role: schema.Assistant}
 			if chunk.Kind == llm.ReasoningVisible {
 				msg.Content = chunk.Text

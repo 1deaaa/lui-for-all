@@ -778,7 +778,7 @@ func (s *Server) toolChat(ctx context.Context, sessionID string, args map[string
 		"summary":                outcome.TaskRun.Summary,
 		"response_locale":        responseLocale,
 		"response_language":      responseLanguage,
-		"ui_blocks":              outcome.TaskRun.UIBlocks,
+		"ui_blocks":              contract.SerializeBlocks(outcome.TaskRun.UIBlocks),
 		"tool_calls":             toolCalls,
 		"available_capabilities": available,
 		"progress":               progressTrace,

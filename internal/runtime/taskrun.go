@@ -135,7 +135,9 @@ func (m *TaskRunManager) Emit(ctx context.Context, run contract.TaskRun, typ con
 		ProjectID:  run.ProjectID,
 		SessionID:  run.SessionID,
 		Type:       typ,
-		Payload:    redact.Map(payload),
+		// 事件载荷走 MapEvent：透传 token 文本分片与 session_id/task_run_id 信封，
+		// 否则正文/思考会被整体脱敏为 ***REDACTED***（Map 是给目标系统响应的严格策略）。
+		Payload:    redact.MapEvent(payload),
 		TraceID:    observability.TraceFrom(ctx),
 		OccurredAt: m.Clock.Now(),
 	})

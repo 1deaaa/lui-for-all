@@ -37,6 +37,37 @@ interface MainModelConfigResponse {
   model_id?: number | null
 }
 
+// 后端 GET /api/llm-status/manager 的真实返回形状：平台列表与模型映射分开、
+// 用途绑定在 usage_slots。后端同时回 selected_platform_id / selected_model_id。
+interface RawManagedModel {
+  id: number
+  platform_id: number
+  model_name: string
+  display_name?: string
+  extra_body?: string
+}
+
+interface RawManagedPlatform {
+  id: number
+  name: string
+  base_url: string
+  has_api_key?: boolean
+  api_key_set?: boolean
+  model_count?: number
+}
+
+interface RawManagerSnapshot {
+  platforms?: RawManagedPlatform[]
+  models?: Record<string, RawManagedModel[]>
+  usage_slots?: Array<{ usage_key: string; selected_platform_id?: number; selected_model_id?: number }>
+  selected_platform_id?: number | null
+  selected_model_id?: number | null
+  platform?: RawManagedPlatform
+  model?: RawManagedModel
+  snapshot?: RawManagerSnapshot
+}
+
+// 前端内部统一形态：以平台为管理单位，模型嵌在平台下。
 interface ManagedModel {
   model_id: number
   model_name: string
@@ -59,6 +90,38 @@ interface LLMManagerSnapshot {
   usage_bindings?: MainModelConfigResponse[]
 }
 
+function normalizeManagerSnapshot(raw: RawManagerSnapshot | null | undefined): LLMManagerSnapshot | null {
+  if (!raw || !Array.isArray(raw.platforms)) {
+    return null
+  }
+  const modelsByPlatform = raw.models ?? {}
+  const platforms: ManagedPlatform[] = raw.platforms.map((p) => ({
+    platform_id: p.id,
+    name: p.name,
+    base_url: p.base_url,
+    api_key_set: Boolean(p.has_api_key ?? p.api_key_set),
+    models: (modelsByPlatform[String(p.id)] ?? []).map((m) => ({
+      model_id: m.id,
+      model_name: m.model_name,
+      display_name: m.display_name || m.model_name,
+      extra_body: m.extra_body ?? '{}',
+    })),
+  }))
+  const mainSlot = raw.usage_slots?.find((s) => s.usage_key === 'main')
+  const selectedPlatformId = raw.selected_platform_id ?? mainSlot?.selected_platform_id ?? null
+  const selectedModelId = raw.selected_model_id ?? mainSlot?.selected_model_id ?? null
+  return {
+    selected_platform_id: selectedPlatformId && selectedPlatformId > 0 ? selectedPlatformId : null,
+    selected_model_id: selectedModelId && selectedModelId > 0 ? selectedModelId : null,
+    platforms,
+    usage_bindings: raw.usage_slots?.map((s) => ({
+      usage_key: s.usage_key,
+      platform_id: s.selected_platform_id ?? null,
+      model_id: s.selected_model_id ?? null,
+    })),
+  }
+}
+
 interface UsageTokenStats {
   usage_key: string
   tokens: number
@@ -77,10 +140,43 @@ interface UsageTokenSnapshot {
   total: UsageTokenStats
 }
 
+// 后端 GET /api/llm-status/usage 真实返回：{ usage: { main|reason: { last_24h, last_7d, total, config } } }，
+// 其中 Totals 只有 tokens/requests/errors（不是 total_tokens）。
+interface RawUsageResponse {
+  usage?: Record<
+    string,
+    {
+      last_24h?: { tokens?: number; requests?: number; errors?: number }
+      last_7d?: { tokens?: number; requests?: number; errors?: number }
+      total?: { tokens?: number; requests?: number; errors?: number }
+    }
+  >
+}
+
+function normalizeUsageSnapshots(raw: RawUsageResponse): UsageTokenSnapshot[] {
+  const toStats = (usageKey: string, t?: { tokens?: number; requests?: number; errors?: number }): UsageTokenStats => ({
+    usage_key: usageKey,
+    tokens: t?.tokens ?? 0,
+    total_tokens: t?.tokens ?? 0,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    requests: t?.requests ?? 0,
+    errors: t?.errors ?? 0,
+  })
+  return Object.entries(raw.usage ?? {}).map(([key, v]) => ({
+    usage_key: key,
+    usage_label: key,
+    last_24h: toStats(key, v.last_24h),
+    last_7d: toStats(key, v.last_7d),
+    total: toStats(key, v.total),
+  }))
+}
+
 interface PlatformProbeSyncResponse {
-  snapshot: LLMManagerSnapshot
-  probed: number
-  created: number
+  snapshot?: RawManagerSnapshot
+  probed?: number
+  synced?: number
+  created?: number
 }
 
 interface PlatformDialogForm {
@@ -106,7 +202,6 @@ const testing = ref(false)
 const loading = ref(false)
 const fetchingModels = ref(false)
 const testStatus = ref<'success' | 'error' | null>(null)
-const availableModels = ref<string[]>([])
 const currentLocale = ref<AppLocale>(getLocale())
 
 const llmKeyConfigured = ref(true)
@@ -175,19 +270,18 @@ const reasonModelOptions = computed(() => reasonSelectedPlatform.value?.models ?
 const mainUsageSnapshot = computed(() => usageSnapshots.value.find((item) => item.usage_key === 'main'))
 const reasonUsageSnapshot = computed(() => usageSnapshots.value.find((item) => item.usage_key === 'reason'))
 
-const currentMainSelectionText = computed(() => {
-  const currentPlatform = platformOptions.value.find(
-    (platform) => platform.platform_id === managerSnapshot.value.selected_platform_id,
-  )
-  if (!currentPlatform) {
-    return t('settings.llm.mainBindingUnset')
-  }
+// 当前选中平台下的模型（主模型选择的目标数据源）
+const mainModelOptions = computed(() => selectedPlatform.value?.models ?? [])
 
-  const modelText = settings.value.llm_model_id || '-'
-  return t('settings.llm.mainBindingValue', {
-    platform: currentPlatform.name,
-    model: modelText,
-  })
+// 主模型当前的数值 ID（绑定在选中平台时才有效），供选择框双向绑定
+const mainSelectedModelId = computed<number | null>(() => {
+  if (!selectedPlatform.value || !settings.value.llm_model_id) {
+    return null
+  }
+  const hit = selectedPlatform.value.models.find(
+    (m) => m.model_name === settings.value.llm_model_id,
+  )
+  return hit?.model_id ?? null
 })
 
 const platformDialogTitle = computed(() => {
@@ -210,9 +304,14 @@ watch(selectedPlatformId, (nextPlatformId) => {
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (axios.isAxiosError(error)) {
-    const detail = (error.response?.data as { detail?: unknown } | undefined)?.detail
+    const data = error.response?.data as { detail?: unknown; error?: unknown } | undefined
+    const detail = data?.detail
     if (typeof detail === 'string' && detail.trim()) {
       return detail
+    }
+    const backendError = data?.error
+    if (typeof backendError === 'string' && backendError.trim()) {
+      return backendError
     }
     if (typeof error.message === 'string' && error.message.trim()) {
       return error.message
@@ -241,6 +340,9 @@ function applyMainModelConfig(config: MainModelConfigResponse) {
 }
 
 function applyReasonModelConfig(config: MainModelConfigResponse) {
+  // 后端未绑定时返回 platform_id/model_id=0（不是 null）；归一为 null 避免下拉显示 "0"
+  const pid = config.platform_id && config.platform_id > 0 ? config.platform_id : null
+  const mid = config.model_id && config.model_id > 0 ? config.model_id : null
   reasonConfig.value = {
     ...reasonConfig.value,
     ...config,
@@ -249,20 +351,37 @@ function applyReasonModelConfig(config: MainModelConfigResponse) {
     llm_api_key: '',
     llm_model_id: config.llm_model_id || '',
     llm_extra_body: config.llm_extra_body || '',
-    platform_id: config.platform_id ?? null,
-    model_id: config.model_id ?? null,
+    platform_id: pid,
+    model_id: mid,
   }
-  reasonPlatformId.value = config.platform_id ?? null
+  reasonPlatformId.value = pid
 }
 
-function applyManagerSnapshot(snapshot: LLMManagerSnapshot) {
+// 统一入口：接受后端原始快照（平台+模型映射+用途槽位），归一化后再应用。
+// 这样首次加载与增删改后的刷新走同一逻辑，不会两处字段理解不一致。
+// preservePlatformId：探测/刷新后保留用户当前选中的平台上下文；快照里的
+// selected_platform_id 只代表 main 用途绑定，未绑定时后端回退首个平台，
+// 若无条件套用会把用户刚选的平台（如 cmd）切走，看起来像探测无反应。
+function applyManagerSnapshot(raw: RawManagerSnapshot, preservePlatformId?: number | null) {
+  const snapshot = normalizeManagerSnapshot(raw)
+  if (!snapshot) {
+    return
+  }
   managerSnapshot.value = snapshot
   syncingPlatformSelection = true
-  selectedPlatformId.value = snapshot.selected_platform_id ?? snapshot.platforms[0]?.platform_id ?? null
+  const fallbackId = snapshot.selected_platform_id ?? snapshot.platforms[0]?.platform_id ?? null
+  const keepId =
+    preservePlatformId !== undefined && preservePlatformId !== null
+      ? preservePlatformId
+      : selectedPlatformId.value
+  selectedPlatformId.value =
+    keepId !== null && snapshot.platforms.some((p) => p.platform_id === keepId) ? keepId : fallbackId
   const reasonBinding = snapshot.usage_bindings?.find((item) => item.usage_key === 'reason')
   if (reasonBinding) {
-    reasonPlatformId.value = reasonBinding.platform_id ?? null
-    reasonConfig.value.model_id = reasonBinding.model_id ?? null
+    reasonPlatformId.value =
+      reasonBinding.platform_id && reasonBinding.platform_id > 0 ? reasonBinding.platform_id : null
+    reasonConfig.value.model_id =
+      reasonBinding.model_id && reasonBinding.model_id > 0 ? reasonBinding.model_id : null
     reasonConfig.value.llm_model_id = reasonBinding.llm_model_id || ''
   }
   syncingPlatformSelection = false
@@ -320,8 +439,8 @@ async function loadReasonModelConfig(showError = true) {
 
 async function loadUsageSnapshots(showError = true) {
   try {
-    const response = await axios.get<UsageTokenSnapshot[]>('/api/llm-status/usage')
-    usageSnapshots.value = response.data || []
+    const response = await axios.get<RawUsageResponse>('/api/llm-status/usage')
+    usageSnapshots.value = normalizeUsageSnapshots(response.data)
   } catch (error: unknown) {
     if (showError) {
       ElMessage.error(getErrorMessage(error, t('settings.messages.usageLoadFailed')))
@@ -332,7 +451,7 @@ async function loadUsageSnapshots(showError = true) {
 async function refreshManagerSnapshot(showError = true) {
   managerLoading.value = true
   try {
-    const response = await axios.get<LLMManagerSnapshot>('/api/llm-status/manager')
+    const response = await axios.get<RawManagerSnapshot>('/api/llm-status/manager')
     applyManagerSnapshot(response.data)
     return true
   } catch (error: unknown) {
@@ -366,8 +485,8 @@ async function loadSettings() {
       axios.get<SettingsResponse>('/api/settings'),
       axios.get<MainModelConfigResponse>('/api/llm-status/main'),
       axios.get<MainModelConfigResponse>('/api/llm-status/usage/reason'),
-      axios.get<LLMManagerSnapshot>('/api/llm-status/manager'),
-      axios.get<UsageTokenSnapshot[]>('/api/llm-status/usage'),
+      axios.get<RawManagerSnapshot>('/api/llm-status/manager'),
+      axios.get<RawUsageResponse>('/api/llm-status/usage'),
     ])
 
     settings.value.safety_default_action = normalizeSafetyAction(settingsRes.data.safety_default_action)
@@ -376,7 +495,7 @@ async function loadSettings() {
     applyMainModelConfig(llmRes.data)
     applyReasonModelConfig(reasonRes.data)
     applyManagerSnapshot(managerRes.data)
-    usageSnapshots.value = usageRes.data || []
+    usageSnapshots.value = normalizeUsageSnapshots(usageRes.data)
   } catch (error: unknown) {
     ElMessage.error(getErrorMessage(error, t('settings.messages.loadFailed')))
   } finally {
@@ -436,7 +555,7 @@ async function saveReasonModelConfig(silent = false) {
 async function saveUsageSelection(usageKey: 'main' | 'reason', platformId: number, modelId: number) {
   managerOperating.value = true
   try {
-    const response = await axios.post<LLMManagerSnapshot>('/api/llm-status/manager/usage-selection', {
+    const response = await axios.post<RawManagerSnapshot>('/api/llm-status/manager/usage-selection', {
       usage_key: usageKey,
       platform_id: platformId,
       model_id: modelId,
@@ -500,16 +619,6 @@ async function saveMcpToken(silent = false) {
   }
 }
 
-function formatApiBase() {
-  let url = settings.value.llm_api_base.trim()
-  if (!url) return
-  url = url.replace(/\/+$/, '')
-  if (!url.endsWith('/v1')) {
-    url = `${url}/v1`
-  }
-  settings.value.llm_api_base = url
-}
-
 function formatExtraBody() {
   let body = settings.value.llm_extra_body.trim()
   if (!body) return
@@ -538,6 +647,69 @@ function formatReasonExtraBody() {
   } catch {
     ElMessage.warning(t('settings.messages.formatJsonWarning'))
     reasonConfig.value.llm_extra_body = body
+  }
+}
+
+// OpenAI Chat Completions 协议的 reasoning_effort 档位（从低到高）
+const REASONING_EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+type ReasoningEffortLevel = (typeof REASONING_EFFORT_LEVELS)[number]
+
+// 解析附加参数为对象：空 / {} / 非法 JSON 时返回 {}；非法时弹警告并返回 null，
+// 交由调用方决定是否中止，避免快捷按钮悄悄覆盖用户手写内容。
+function parseExtraBodyObject(raw: string): Record<string, unknown> | null {
+  const text = (raw || '').trim()
+  if (!text || text === '{}') {
+    return {}
+  }
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+    ElMessage.warning(t('settings.messages.formatJsonWarning'))
+    return null
+  } catch {
+    ElMessage.warning(t('settings.messages.formatJsonWarning'))
+    return null
+  }
+}
+
+function currentReasoningEffort(raw: string): ReasoningEffortLevel | '' {
+  const obj = parseExtraBodyObject(raw)
+  if (!obj) {
+    return ''
+  }
+  const v = obj['reasoning_effort']
+  return typeof v === 'string' && (REASONING_EFFORT_LEVELS as readonly string[]).includes(v)
+    ? (v as ReasoningEffortLevel)
+    : ''
+}
+
+const mainReasoningEffort = computed(() => currentReasoningEffort(settings.value.llm_extra_body))
+const reasonReasoningEffort = computed(() => currentReasoningEffort(reasonConfig.value.llm_extra_body || ''))
+
+// 快捷设置 reasoning_effort：合并进现有 JSON（保留其它字段）；
+// level 为空字符串时移除该字段。写回后立即持久化对应用途的配置。
+async function applyReasoningEffort(target: 'main' | 'reason', level: ReasoningEffortLevel | '') {
+  const raw = target === 'main' ? settings.value.llm_extra_body : reasonConfig.value.llm_extra_body || ''
+  const obj = parseExtraBodyObject(raw)
+  if (!obj) {
+    return
+  }
+  if (level) {
+    obj['reasoning_effort'] = level
+  } else {
+    delete obj['reasoning_effort']
+  }
+  const next = JSON.stringify(obj)
+  if (target === 'main') {
+    settings.value.llm_extra_body = next
+    formatExtraBody()
+    await persistMainModelConfig()
+  } else {
+    reasonConfig.value.llm_extra_body = next
+    formatReasonExtraBody()
+    await saveReasonModelConfig(false)
   }
 }
 
@@ -592,7 +764,7 @@ async function submitPlatformDialog() {
   try {
     let response
     if (platformDialogMode.value === 'create') {
-      response = await axios.post<LLMManagerSnapshot>('/api/llm-status/manager/platforms', {
+      response = await axios.post<RawManagerSnapshot>('/api/llm-status/manager/platforms', {
         name,
         base_url: baseUrl,
         api_key: platformForm.value.api_key.trim(),
@@ -621,7 +793,7 @@ async function submitPlatformDialog() {
         updatePayload.api_key = platformForm.value.clear_api_key ? '' : platformForm.value.api_key.trim()
       }
 
-      response = await axios.put<LLMManagerSnapshot>(
+      response = await axios.put<RawManagerSnapshot>(
         `/api/llm-status/manager/platforms/${selectedPlatformId.value}`,
         updatePayload,
       )
@@ -656,7 +828,7 @@ async function deleteCurrentPlatform() {
     )
 
     managerOperating.value = true
-    const response = await axios.delete<LLMManagerSnapshot>(
+    const response = await axios.delete<RawManagerSnapshot>(
       `/api/llm-status/manager/platforms/${selectedPlatform.value.platform_id}`,
     )
     applyManagerSnapshot(response.data)
@@ -671,77 +843,53 @@ async function deleteCurrentPlatform() {
   }
 }
 
+// 以平台为管理单位：选中平台只更新当前平台上下文，不自动改主模型绑定。
+// 主模型 = 当前平台 + 明确选中的模型（见 handleMainModelChange）。
 async function switchPlatformAsMain(platformId: number) {
-  managerOperating.value = true
-  try {
-    let currentPlatform = platformOptions.value.find((item) => item.platform_id === platformId)
-    if (!currentPlatform) {
-      return
-    }
-
-    let preferredModelId: number | null =
-      currentPlatform.models.find((model) => model.model_id === managerSnapshot.value.selected_model_id)?.model_id ??
-      currentPlatform.models[0]?.model_id ??
-      null
-
-    if (preferredModelId === null) {
-      const probeResponse = await axios.post<PlatformProbeSyncResponse>(
-        `/api/llm-status/manager/platforms/${platformId}/probe-and-sync`,
-      )
-      applyManagerSnapshot(probeResponse.data.snapshot)
-
-      currentPlatform = probeResponse.data.snapshot.platforms.find((item) => item.platform_id === platformId)
-      preferredModelId =
-        currentPlatform?.models.find((model) => model.model_id === probeResponse.data.snapshot.selected_model_id)
-          ?.model_id ??
-        currentPlatform?.models[0]?.model_id ??
-        null
-
-      if (preferredModelId === null) {
-        ElMessage.warning(t('settings.llm.noModelsHint'))
-        syncingPlatformSelection = true
-        selectedPlatformId.value = managerSnapshot.value.selected_platform_id
-        syncingPlatformSelection = false
-        return
-      }
-
-      if (probeResponse.data.created > 0) {
-        ElMessage.success(t('settings.messages.modelsProbed', { count: probeResponse.data.created }))
-      }
-    }
-
-    const response = await axios.post<LLMManagerSnapshot>('/api/llm-status/manager/main-selection', {
-      platform_id: platformId,
-      model_id: preferredModelId,
-    })
-    applyManagerSnapshot(response.data)
-    await loadMainModelConfig(false)
-    ElMessage.success(t('settings.messages.mainSelectionSaved'))
-  } catch (error: unknown) {
-    ElMessage.error(getErrorMessage(error, t('settings.messages.saveFailed')))
-    syncingPlatformSelection = true
-    selectedPlatformId.value = managerSnapshot.value.selected_platform_id
-    syncingPlatformSelection = false
-  } finally {
-    managerOperating.value = false
+  syncingPlatformSelection = true
+  selectedPlatformId.value = platformId
+  syncingPlatformSelection = false
+  // 切平台后主模型选择应跟随新平台：若当前主模型不属于新平台则清空，
+  // 由用户在主模型下拉中明确选择；有已绑定模型时该下拉默认回显它。
+  const platform = platformOptions.value.find((item) => item.platform_id === platformId)
+  const stillValid = platform?.models.some((m) => m.model_name === settings.value.llm_model_id)
+  if (!stillValid) {
+    settings.value.llm_model_id = ''
   }
 }
 
+// 主模型选择：平台上下文已确定，这里仅把选中的模型（数值 ID）绑为 main 用途。
+async function handleMainModelChange(modelId: number | null) {
+  if (modelId === null || selectedPlatformId.value === null) {
+    return
+  }
+  const platform = selectedPlatform.value
+  const model = platform?.models.find((m) => m.model_id === modelId)
+  if (!model) {
+    return
+  }
+  settings.value.llm_model_id = model.model_name
+  settings.value.llm_api_base = platform?.base_url ?? ''
+  await saveUsageSelection('main', selectedPlatformId.value, modelId)
+}
+
 async function testConnection() {
-  formatApiBase()
   formatExtraBody()
   testing.value = true
   testStatus.value = null
   try {
-    await persistMainModelConfig()
-    const response = await axios.post<{ reply?: string; speed?: number | null }>('/api/llm-status/test', {
-      llm_api_base: settings.value.llm_api_base,
-      llm_api_key: settings.value.llm_api_key,
+    const platform = selectedPlatform.value
+    const response = await axios.post<{ ok?: boolean; detail?: string; reply?: string; speed?: number | null; result?: { content?: string } }>('/api/llm-status/test', {
+      llm_api_base: platform?.base_url ?? settings.value.llm_api_base,
+      llm_api_key: '',
       llm_model_id: settings.value.llm_model_id,
       llm_extra_body: settings.value.llm_extra_body,
     })
+    if (response.data.ok === false) {
+      throw new Error(response.data.detail || t('settings.messages.testFailed'))
+    }
     tokenSpeed.value = typeof response.data.speed === 'number' ? response.data.speed : null
-    ElMessage.success(t('settings.messages.testSuccess', { reply: response.data.reply || '' }))
+    ElMessage.success(t('settings.messages.testSuccess', { reply: response.data.reply || response.data.result?.content || '' }))
     testStatus.value = 'success'
   } catch (error: unknown) {
     ElMessage.error(getErrorMessage(error, t('settings.messages.testFailed')))
@@ -751,38 +899,35 @@ async function testConnection() {
   }
 }
 
+// 探测当前选中平台：用 probe-and-sync 把 /models 同步进平台模型库，
+// 同步结果直接刷新平台快照，主模型下拉随即出现新模型。无需也无处再填地址/Key。
 async function fetchModels() {
-  if (!settings.value.llm_api_base) {
-    ElMessage.warning(t('settings.messages.apiBaseRequired'))
+  if (selectedPlatformId.value === null || !selectedPlatform.value) {
+    ElMessage.warning(t('settings.messages.platformRequired'))
     return
   }
-
-  formatApiBase()
+  const probedPlatformId = selectedPlatformId.value
   fetchingModels.value = true
   try {
-    await persistMainModelConfig()
-    const response = await axios.post<{ models?: string[] }>('/api/llm-status/probe', {
-      llm_api_base: settings.value.llm_api_base,
-      llm_api_key: settings.value.llm_api_key,
-      llm_model_id: '',
-      llm_extra_body: '',
-    })
-    availableModels.value = response.data.models || []
-    if (availableModels.value.length === 0) {
+    const response = await axios.post<PlatformProbeSyncResponse>(
+      `/api/llm-status/manager/platforms/${probedPlatformId}/probe-and-sync`,
+    )
+    if (response.data.snapshot) {
+      applyManagerSnapshot(response.data.snapshot, probedPlatformId)
+    } else {
+      await refreshManagerSnapshot(false)
+    }
+    const probed =
+      response.data.probed ?? managerSnapshot.value.platforms.find((p) => p.platform_id === selectedPlatformId.value)?.models.length ?? 0
+    if (probed === 0) {
       ElMessage.warning(t('settings.messages.modelsEmpty'))
     } else {
-      ElMessage.success(t('settings.messages.modelsProbed', { count: availableModels.value.length }))
+      ElMessage.success(t('settings.messages.modelsProbed', { count: probed }))
     }
   } catch (error: unknown) {
     ElMessage.error(getErrorMessage(error, t('settings.messages.probeFailed')))
   } finally {
     fetchingModels.value = false
-  }
-}
-
-function handleModelSelectVisible(visible: boolean) {
-  if (visible && availableModels.value.length === 0) {
-    void fetchModels()
   }
 }
 
@@ -879,8 +1024,9 @@ function highlightJson(code: string) {
 
 async function checkLlmKeyStatus() {
   try {
-    const resp = await axios.get<{ configured: boolean }>('/api/llm-status/llm-key-status')
-    llmKeyConfigured.value = resp.data.configured
+    // 后端真实返回 { has_active_key, ... }，不是 { configured }；兼容两种字段避免误报未配置。
+    const resp = await axios.get<{ configured?: boolean; has_active_key?: boolean }>('/api/llm-status/llm-key-status')
+    llmKeyConfigured.value = Boolean(resp.data.has_active_key ?? resp.data.configured)
   } catch {
     llmKeyConfigured.value = false
   }
@@ -1057,6 +1203,41 @@ onMounted(async () => {
               </div>
             </template>
             
+            <!-- 平台为管理单位：先选平台（置顶，与增删按钮同行），再选该平台下的主模型 -->
+            <div class="manager-panel platform-top-panel" v-loading="managerLoading || managerOperating">
+              <el-form-item :label="t('settings.llm.platformLabel')" class="manager-form-item platform-form-item">
+                <div class="platform-row">
+                  <el-select
+                    v-model="selectedPlatformId"
+                    class="platform-select"
+                    :placeholder="t('settings.llm.platformPlaceholder')"
+                    :disabled="platformOptions.length === 0"
+                  >
+                    <el-option
+                      v-for="platform in platformOptions"
+                      :key="platform.platform_id"
+                      :label="formatPlatformLabel(platform)"
+                      :value="platform.platform_id"
+                    />
+                  </el-select>
+                  <div class="manager-actions">
+                    <el-button plain @click="openCreatePlatformDialog">
+                      <Icon icon="lucide:plus-circle" class="btn-icon" />
+                      {{ t('settings.llm.addPlatform') }}
+                    </el-button>
+                    <el-button plain :disabled="!selectedPlatform" @click="openEditPlatformDialog">
+                      <Icon icon="lucide:pen-square" class="btn-icon" />
+                      {{ t('settings.llm.editPlatform') }}
+                    </el-button>
+                    <el-button plain type="danger" :disabled="!selectedPlatform" @click="deleteCurrentPlatform">
+                      <Icon icon="lucide:trash-2" class="btn-icon" />
+                      {{ t('settings.llm.deletePlatform') }}
+                    </el-button>
+                  </div>
+                </div>
+              </el-form-item>
+            </div>
+
             <el-row :gutter="24" class="model-config-grid">
               <el-col :span="24" :lg="12">
                 <div class="model-config-column">
@@ -1068,33 +1249,44 @@ onMounted(async () => {
                     </div>
                   </div>
 
-                  <el-form-item :label="t('settings.llm.apiBaseLabel')">
-                    <el-input v-model="settings.llm_api_base" :placeholder="t('settings.llm.apiBasePlaceholder')" @blur="formatApiBase" />
-                  </el-form-item>
                   <el-form-item :label="t('settings.llm.modelIdLabel')">
                     <div class="model-select-wrap">
                       <el-select
-                        v-model="settings.llm_model_id"
+                        :model-value="mainSelectedModelId"
                         :placeholder="t('settings.llm.modelIdPlaceholder')"
                         filterable
-                        allow-create
                         default-first-option
                         :loading="fetchingModels"
-                        @visible-change="handleModelSelectVisible"
-                        @change="() => saveSettings(false)"
+                        :disabled="!selectedPlatform || mainModelOptions.length === 0"
+                        @change="handleMainModelChange"
                         class="model-select"
                       >
                         <template #prefix><Icon icon="lucide:bot" /></template>
-                        <el-option v-for="model in availableModels" :key="model" :label="model" :value="model" />
+                        <el-option v-for="model in mainModelOptions" :key="model.model_id" :label="model.model_name" :value="model.model_id" />
                       </el-select>
-                      <el-button @click="fetchModels" :loading="fetchingModels" plain>
+                      <el-button @click="fetchModels" :loading="fetchingModels" :disabled="!selectedPlatform" plain>
                         <Icon icon="lucide:radar" /> {{ t('settings.llm.probeModels') }}
                       </el-button>
+                    </div>
+                    <div v-if="selectedPlatform && mainModelOptions.length === 0" class="manager-empty-hint">
+                      {{ t('settings.llm.noModelsHint') }}
                     </div>
                   </el-form-item>
                   <el-collapse v-model="mainExtraBodyExpanded" class="extra-body-collapse">
                     <el-collapse-item name="main">
                       <template #title><Icon icon="lucide:braces" /> {{ t('settings.llm.extraBodyLabel') }}</template>
+                      <div class="reasoning-effort-row">
+                        <span>{{ t('settings.llm.reasoningEffortLabel') }}</span>
+                        <el-select
+                          :model-value="mainReasoningEffort"
+                          :placeholder="t('settings.llm.reasoningEffortPlaceholder')"
+                          clearable
+                          class="reasoning-effort-select"
+                          @change="(v: string) => applyReasoningEffort('main', (v || '') as ReasoningEffortLevel | '')"
+                        >
+                          <el-option v-for="level in REASONING_EFFORT_LEVELS" :key="level" :label="level" :value="level" />
+                        </el-select>
+                      </div>
                       <el-input
                         v-model="settings.llm_extra_body"
                         type="textarea"
@@ -1148,6 +1340,18 @@ onMounted(async () => {
                   <el-collapse v-model="reasonExtraBodyExpanded" class="extra-body-collapse">
                     <el-collapse-item name="reason">
                       <template #title><Icon icon="lucide:braces" /> {{ t('settings.llm.extraBodyLabel') }}</template>
+                      <div class="reasoning-effort-row">
+                        <span>{{ t('settings.llm.reasoningEffortLabel') }}</span>
+                        <el-select
+                          :model-value="reasonReasoningEffort"
+                          :placeholder="t('settings.llm.reasoningEffortPlaceholder')"
+                          clearable
+                          class="reasoning-effort-select"
+                          @change="(v: string) => applyReasoningEffort('reason', (v || '') as ReasoningEffortLevel | '')"
+                        >
+                          <el-option v-for="level in REASONING_EFFORT_LEVELS" :key="level" :label="level" :value="level" />
+                        </el-select>
+                      </div>
                       <el-input
                         v-model="reasonConfig.llm_extra_body"
                         type="textarea"
@@ -1188,53 +1392,6 @@ onMounted(async () => {
               </div>
             </div>
 
-            <el-divider class="manager-divider" content-position="left">
-              {{ t('settings.llm.managerSectionTitle') }}
-            </el-divider>
-            <p class="manager-hint">{{ t('settings.llm.managerSectionDesc') }}</p>
-
-            <div class="manager-panel" v-loading="managerLoading || managerOperating">
-              <el-form-item :label="t('settings.llm.platformLabel')" class="manager-form-item">
-                <el-select
-                  v-model="selectedPlatformId"
-                  class="manager-select"
-                  :placeholder="t('settings.llm.platformPlaceholder')"
-                  :disabled="platformOptions.length === 0"
-                >
-                  <el-option
-                    v-for="platform in platformOptions"
-                    :key="platform.platform_id"
-                    :label="formatPlatformLabel(platform)"
-                    :value="platform.platform_id"
-                  />
-                </el-select>
-              </el-form-item>
-
-              <div class="manager-actions">
-                <el-button plain @click="openCreatePlatformDialog">
-                  <Icon icon="lucide:plus-circle" class="btn-icon" />
-                  {{ t('settings.llm.addPlatform') }}
-                </el-button>
-                <el-button plain :disabled="!selectedPlatform" @click="openEditPlatformDialog">
-                  <Icon icon="lucide:pen-square" class="btn-icon" />
-                  {{ t('settings.llm.editPlatform') }}
-                </el-button>
-                <el-button plain type="danger" :disabled="!selectedPlatform" @click="deleteCurrentPlatform">
-                  <Icon icon="lucide:trash-2" class="btn-icon" />
-                  {{ t('settings.llm.deletePlatform') }}
-                </el-button>
-              </div>
-
-              <div class="manager-main-binding">{{ currentMainSelectionText }}</div>
-              <div v-if="selectedPlatform" class="manager-platform-state">
-                <Icon icon="lucide:key-round" />
-                {{ selectedPlatform.api_key_set ? t('settings.llm.apiKeyConfigured') : t('settings.llm.apiKeyMissing') }}
-              </div>
-
-              <div v-if="selectedPlatform && selectedPlatform.models.length === 0" class="manager-empty-hint">
-                {{ t('settings.llm.noModelsHint') }}
-              </div>
-            </div>
           </el-card>
 
           <!-- Safety Config Card -->
@@ -1690,6 +1847,20 @@ onMounted(async () => {
   background: transparent;
 }
 
+/* reasoning_effort 快捷档位：与附加参数文本框同处折叠区 */
+.reasoning-effort-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+
+.reasoning-effort-select {
+  width: 180px;
+}
+
 .usage-summary {
   margin-top: 24px;
   padding: 16px 18px;
@@ -1771,6 +1942,28 @@ onMounted(async () => {
   background: linear-gradient(180deg, #fcfcfc 0%, #ffffff 100%);
 }
 
+/* 平台置顶面板：位于主/建图模型配置之上，先选平台再选模型；下拉与增删按钮同行 */
+.platform-top-panel {
+  margin-bottom: 20px;
+}
+
+.platform-form-item {
+  margin-bottom: 0;
+}
+
+.platform-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+/* 平台下拉占剩余宽度，三个按钮紧贴其右侧同一行 */
+.platform-select {
+  flex: 1;
+  min-width: 0;
+}
+
 .manager-form-item {
   margin-bottom: 12px;
 }
@@ -1781,24 +1974,10 @@ onMounted(async () => {
 
 .manager-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 10px;
-  margin-bottom: 12px;
-}
-
-.manager-main-binding {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-
-.manager-platform-state {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  flex: none;
 }
 
 .manager-empty-hint {
@@ -1987,13 +2166,14 @@ onMounted(async () => {
     flex-direction: column;
   }
 
-  .manager-actions {
+  /* 窄屏：平台下拉与按钮上下排布，避免挤压 */
+  .platform-row {
     flex-direction: column;
     align-items: stretch;
   }
 
-  .manager-main-binding {
-    line-height: 1.5;
+  .manager-actions {
+    flex-wrap: wrap;
   }
 
   .usage-summary-grid {

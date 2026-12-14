@@ -32,6 +32,8 @@ export const useSessionStore = defineStore('session', () => {
   const streamingMessageId = ref<string | null>(null)  // 正文消息 ID
   const streamingThoughtId = ref<string | null>(null)   // 推理消息 ID
   const currentTaskRunId = ref<string | null>(null)
+  // 任务终态后进度条自动收起（避免永久滞留一条空白/100% 条）；新任务开始时复位。
+  const progressDismissed = ref(false)
   const stopLoading = ref(false)
   const stopRequested = ref(false)
   // 当前任务流式期间收集的 HTTP 调用记录
@@ -97,39 +99,116 @@ export const useSessionStore = defineStore('session', () => {
     loading.value = true
     error.value = null
 
+    // 会话标题：取前 20 字同步到 historyList（与流式执行并行，不再等同步接口返回）
+    if (currentSession.value && !currentSession.value.title) {
+      const autoTitle = content.slice(0, 20)
+      currentSession.value = { ...currentSession.value, title: autoTitle }
+      const idx = historyList.value.findIndex(s => s.id === currentSession.value!.id)
+      if (idx !== -1) {
+        historyList.value.splice(idx, 1, { ...historyList.value[idx], title: autoTitle })
+      }
+    }
+
     try {
-      const response = await axios.post(
-        `/api/sessions/${currentSession.value.id}/messages`,
-        { content }
-      )
-
-      currentTaskRun.value = {
-        id: response.data.task_run_id,
-        session_id: currentSession.value.id,
-        project_id: currentSession.value.project_id,
-        user_message: content,
-        status: response.data.status,
-        trace_id: '',
-        created_at: new Date().toISOString(),
-      }
-
-      // 若当前会话还没有标题，取本条消息前 20 字同步到 historyList
-      if (currentSession.value && !currentSession.value.title) {
-        const autoTitle = content.slice(0, 20)
-        currentSession.value = { ...currentSession.value, title: autoTitle }
-        const idx = historyList.value.findIndex(s => s.id === currentSession.value!.id)
-        if (idx !== -1) {
-          historyList.value.splice(idx, 1, { ...historyList.value[idx], title: autoTitle })
-        }
-      }
-      startEventStream(response.data.task_run_id)
-      return response.data
+      // 真流式发送：POST /api/chat/stream 在执行期间增量推送事件帧，
+      // 前端边收边渲染（思考/正文逐字增长）。此前走同步 POST /sessions/{id}/messages
+      // 必须等整轮跑完（实测 16s）才返回、再连 SSE 回放，表现为长时间「AI 处理中」
+      // 后一次性弹出全部结果——那不是流式。审批恢复（resume）仍走 EventSource，
+      // 语义不变。
+      await streamChatMessage(content, currentSession.value.id, currentSession.value.project_id)
     } catch (e: any) {
       error.value = e.message || t('sessionStore.sendMessageFailed')
       console.error('发送消息失败:', e)
       throw e
     } finally {
       loading.value = false
+    }
+  }
+
+  // streamChatMessage 以 fetch 增量读取 /api/chat/stream 的 SSE 帧，
+  // 逐帧喂给 handleSSEEvent（与 EventSource 路径共用同一套渲染逻辑）。
+  // 后端 streamLive 每 25ms 轮询已落账事件增量推送，帧到达即渲染，
+  // 因此思考与正文都能在生成中逐字增长，而不是终态一次性弹出。
+  async function streamChatMessage(content: string, sessionID: string, projectID: string) {
+    // 关闭可能残留的旧 EventSource，避免两路事件流交叉写入同一消息列表。
+    closeEventStream()
+    isStreaming.value = true
+    stopRequested.value = false
+    stopLoading.value = false
+    progressDismissed.value = false
+    progressPercent.value = 0
+    progressMessage.value = t('sessionStore.requestAccepted')
+    runtimeEvents.value = []
+    pendingHttpCalls.value = []
+    uiBlocks.value = []
+    streamingMessageId.value = null
+    streamingThoughtId.value = null
+    currentTaskRunId.value = null
+
+    const jwt = localStorage.getItem('lui_jwt') || ''
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+      },
+      body: JSON.stringify({
+        project_id: projectID,
+        session_id: sessionID,
+        content,
+        locale: getLocale(),
+      }),
+    })
+    if (!res.ok || !res.body) {
+      const detail = await res.text().catch(() => '')
+      throw new Error(detail || `HTTP ${res.status}`)
+    }
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let sep = buffer.indexOf('\n\n')
+      while (sep !== -1) {
+        const rawFrame = buffer.slice(0, sep)
+        buffer = buffer.slice(sep + 2)
+        handleFrame(rawFrame)
+        sep = buffer.indexOf('\n\n')
+      }
+    }
+    // 尾帧（无双换行结尾的最后一帧）兜底处理一次
+    if (buffer.trim()) handleFrame(buffer)
+  }
+
+  // handleFrame 解析一帧 SSE 文本（event:/data: 行），转交统一事件处理器。
+  function handleFrame(rawFrame: string) {
+    let eventName = ''
+    let dataText = ''
+    for (const line of rawFrame.split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed.startsWith('event:')) eventName = trimmed.slice(6).trim()
+      else if (trimmed.startsWith('data:')) dataText += trimmed.slice(5).trim()
+    }
+    if (!dataText || dataText === 'undefined') return
+    try {
+      const data = JSON.parse(dataText)
+      handleSSEEvent({ event: eventName || data.event || '', ...data })
+      if (data.task_run_id) currentTaskRunId.value = data.task_run_id
+      if (data.task_run_id && !currentTaskRun.value) {
+        currentTaskRun.value = {
+          id: data.task_run_id,
+          session_id: data.session_id || currentSession.value?.id || '',
+          project_id: data.project_id || currentSession.value?.project_id || '',
+          user_message: '',
+          status: 'running',
+          trace_id: '',
+          created_at: new Date().toISOString(),
+        }
+      }
+    } catch (e) {
+      console.error('解析流式帧失败:', rawFrame, e)
     }
   }
 
@@ -215,6 +294,7 @@ export const useSessionStore = defineStore('session', () => {
     isStreaming.value = true
     stopRequested.value = false
     stopLoading.value = false
+    progressDismissed.value = false
     progressPercent.value = 0
     progressMessage.value = resumeOpts ? t('sessionStore.approvedActionRunning') : t('sessionStore.requestAccepted')
     runtimeEvents.value = []
@@ -331,38 +411,74 @@ export const useSessionStore = defineStore('session', () => {
           : currentTaskRun.value
         stopRequested.value = false
         progressMessage.value = t('sessionStore.taskStarted')
+        // 每轮任务开始强制重置流式占位：上一轮的 streamingMessageId/
+        // streamingThoughtId 若残留，后续 thought_emitted 会被合并逻辑误挂到
+        // 已完成的历史消息上（表现为新一轮没有思考面板、思考串到旧回复下）。
         streamingMessageId.value = null
+        streamingThoughtId.value = null
         break
 
-      case 'token_emitted':
+      case 'token_emitted': {
+        // 兼容历史字段名：上游 delta 若曾用 text，这里一并读取，避免正文流为空。
+        const piece = (event.token || event.text || '') as string
         if (!streamingMessageId.value) {
-          const newId = `assistant-${Date.now()}`
-          messages.value.push({
-            id: newId,
-            role: 'assistant',
-            content: event.token || '',
-            task_run_id: event.task_run_id,
-            created_at: new Date().toISOString(),
-          })
-          streamingMessageId.value = newId
+          // 若思考已占位为独立消息，正文应续写到同一条消息下（与落账的单条
+          // assistant 消息+metadata.thought 形状一致，避免刷新后一分为二）。
+          // 必须校验占位消息属于当前任务轮次，否则上一轮残留 id 会被误续写。
+          const thoughtIdx = streamingThoughtId.value
+            ? messages.value.findIndex((m) => m.id === streamingThoughtId.value
+                && (event.task_run_id ? m.task_run_id === event.task_run_id : true))
+            : -1
+          if (thoughtIdx !== -1) {
+            const old = messages.value[thoughtIdx]
+            messages.value.splice(thoughtIdx, 1, { ...old, content: old.content + piece })
+            streamingMessageId.value = old.id
+          } else {
+            const newId = `assistant-${Date.now()}`
+            messages.value.push({
+              id: newId,
+              role: 'assistant',
+              content: piece,
+              task_run_id: event.task_run_id,
+              created_at: new Date().toISOString(),
+            })
+            streamingMessageId.value = newId
+          }
         } else {
           const idx = messages.value.findIndex((m) => m.id === streamingMessageId.value)
           if (idx !== -1) {
             const old = messages.value[idx]
-            messages.value.splice(idx, 1, { ...old, content: old.content + (event.token || '') })
+            messages.value.splice(idx, 1, { ...old, content: old.content + piece })
           }
         }
         _scrollToBottom()
         break
+      }
 
-      case 'thought_emitted':
+      case 'thought_emitted': {
+        // 契约字段为 token（API_REFERENCE）；兼容历史误发的 text，避免思考面板空白。
+        const piece = (event.token || event.text || '') as string
         if (!streamingThoughtId.value) {
+          // 正文可能先于思考到达（少数网关次序）：思考应挂到已有正文消息上，
+          // 而不是另起一条空正文消息；同样必须校验属于当前任务轮次，
+          // 防止上一轮残留的正文消息 id 把本轮思考误挂到历史回复下。
+          if (streamingMessageId.value) {
+            const idx = messages.value.findIndex((m) => m.id === streamingMessageId.value
+              && (event.task_run_id ? m.task_run_id === event.task_run_id : true))
+            if (idx !== -1) {
+              const old = messages.value[idx]
+              messages.value.splice(idx, 1, { ...old, thought: (old.thought || '') + piece })
+              streamingThoughtId.value = old.id
+              _scrollToBottom()
+              break
+            }
+          }
           const newId = `assistant-thought-${Date.now()}`
           messages.value.push({
             id: newId,
             role: 'assistant',
             content: '',
-            thought: event.token || '',
+            thought: piece,
             task_run_id: event.task_run_id,
             created_at: new Date().toISOString(),
           })
@@ -371,11 +487,12 @@ export const useSessionStore = defineStore('session', () => {
           const idx = messages.value.findIndex((m) => m.id === streamingThoughtId.value)
           if (idx !== -1) {
             const old = messages.value[idx]
-            messages.value.splice(idx, 1, { ...old, thought: (old.thought || '') + (event.token || '') })
+            messages.value.splice(idx, 1, { ...old, thought: (old.thought || '') + piece })
           }
         }
         _scrollToBottom()
         break
+      }
 
       case 'task_progress':
         progressPercent.value = Math.min(100, Math.max(0, Math.round((event.progress || 0) * 100)))
@@ -451,21 +568,50 @@ export const useSessionStore = defineStore('session', () => {
         const httpCallsSnapshot = pendingHttpCalls.value?.length ? [...pendingHttpCalls.value] : undefined
         pendingHttpCalls.value = []
         if (event.summary) {
-          let summaryRendered = false
-          if (streamingMessageId.value) {
-            const idx = messages.value.findIndex(m => m.id === streamingMessageId.value)
-            if (idx !== -1) {
-              const old = messages.value[idx]
-              messages.value.splice(idx, 1, {
-                ...old,
-                content: old.content || event.summary,
-                metadata: httpCallsSnapshot ? { http_calls: httpCallsSnapshot } : old.metadata,
-              })
-              summaryRendered = true
-            }
+          // 同轮去重：优先按 task_run_id 找已渲染的助手消息（流式占位与思考占位可能
+          // 是同一条，也可能被错误地拆成两条——此前终态在流式消息与思考占位之间
+          // 找不到目标时会新建一条助手消息，与流式半截拼凑件并存，表现为同一轮
+          // 出现两条回复、公式一好一坏）。这里先按 task_run_id 收敛到唯一一条。
+          let targetIdx = streamingMessageId.value
+            ? messages.value.findIndex(m => m.id === streamingMessageId.value)
+            : -1
+          if (targetIdx === -1 && streamingThoughtId.value) {
+            targetIdx = messages.value.findIndex(m => m.id === streamingThoughtId.value)
           }
-
-          if (!summaryRendered) {
+          if (targetIdx === -1 && event.task_run_id) {
+            targetIdx = messages.value.findIndex(m => m.role === 'assistant' && m.task_run_id === event.task_run_id)
+          }
+          if (targetIdx !== -1) {
+            const old = messages.value[targetIdx]
+            // 同轮若被拆成两条（一条只有思考、一条只有正文半截），把思考合并进来后
+            // 删除多余的那条，保证一轮只有一个助手气泡。
+            let mergedThought = old.thought || old.metadata?.thought || ''
+            for (let i = messages.value.length - 1; i >= 0; i--) {
+              const m = messages.value[i]
+              if (i !== targetIdx && m.role === 'assistant' && event.task_run_id && m.task_run_id === event.task_run_id) {
+                mergedThought = mergedThought || m.thought || m.metadata?.thought || ''
+                if (!old.content && m.content) {
+                  // 目标条为空时以同轮另一条的正文为准
+                  messages.value[targetIdx] = { ...messages.value[targetIdx], content: m.content }
+                }
+                messages.value.splice(i, 1)
+                if (i < targetIdx) targetIdx--
+              }
+            }
+            const cur = messages.value[targetIdx]
+            // 流式分片已拼出完整正文时绝不再用 summary 覆盖/续写（分片与摘要同为全文时
+            // 续写会把同一句话渲染两遍）；仅当正文为空才回填摘要，并以完整摘要为准
+            // 纠正流式半截公式（半截分片可能把 \frac 拆散）。
+            const nextContent = cur.content && cur.content.length >= event.summary.length * 0.9
+              ? cur.content
+              : event.summary
+            messages.value.splice(targetIdx, 1, {
+              ...cur,
+              content: nextContent,
+              thought: mergedThought || cur.thought,
+              metadata: httpCallsSnapshot ? { http_calls: httpCallsSnapshot, thought: mergedThought || cur.thought } : (mergedThought || cur.thought ? { thought: mergedThought || cur.thought } : cur.metadata),
+            })
+          } else {
             messages.value.push({
               id: `assistant-${Date.now()}`,
               role: 'assistant',
@@ -486,16 +632,26 @@ export const useSessionStore = defineStore('session', () => {
         streamingMessageId.value = null
         streamingThoughtId.value = null
         closeEventStream()
+        scheduleProgressDismiss()
         // 任务完成后滚动到最底部
         _scrollToBottom()
         break
       }
 
-      case 'ui_block_emitted':
-        if (event.block_data) {
-          uiBlocks.value.push(event.block_data as UIBlock)
+      case 'ui_block_emitted': {
+        if (!event.block_data) break
+        const block = event.block_data as UIBlock
+        // resume（审批恢复）会重放同一批 block，按 (task_run_id, block_index) 去重，
+        // 避免同一结果渲染两遍；新任务的块则正常追加。
+        const runId = (event as any).task_run_id || currentTaskRunId.value || ''
+        const idx = (event as any).block_index
+        const key = `${runId}:${idx ?? block.id ?? ''}`
+        const exists = uiBlocks.value.some((b: any) => b._blockKey === key)
+        if (!exists) {
+          uiBlocks.value.push({ ...block, _blockKey: key } as UIBlock)
         }
         break
+      }
 
       case 'write_approval_required': {
         // 将审批面板嵌入消息流，固定在当前位置
@@ -588,6 +744,7 @@ export const useSessionStore = defineStore('session', () => {
             created_at: new Date().toISOString(),
           })
           closeEventStream()
+          scheduleProgressDismiss()
           break
         }
 
@@ -598,6 +755,7 @@ export const useSessionStore = defineStore('session', () => {
           : currentTaskRun.value
         isStreaming.value = false
         closeEventStream()
+        scheduleProgressDismiss()
         break
 
       case 'approval_pending':
@@ -621,6 +779,17 @@ export const useSessionStore = defineStore('session', () => {
     }
     isStreaming.value = false
     stopLoading.value = false
+  }
+
+  // 任务进入终态后短暂停留再收起进度条，避免截图里永久滞留的空白/100% 条；
+  // 新任务开始（startEventStream）会把 progressDismissed 复位。
+  let _progressDismissTimer: ReturnType<typeof setTimeout> | null = null
+  function scheduleProgressDismiss() {
+    if (_progressDismissTimer) clearTimeout(_progressDismissTimer)
+    _progressDismissTimer = setTimeout(() => {
+      progressDismissed.value = true
+      _progressDismissTimer = null
+    }, 1200)
   }
 
   const HISTORY_CACHE_PREFIX = 'lui_history_'
@@ -767,6 +936,7 @@ export const useSessionStore = defineStore('session', () => {
     error,
     progressPercent,
     progressMessage,
+    progressDismissed,
     runtimeEvents,
     runtimeEventsByTaskRun,
     stopLoading,

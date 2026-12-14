@@ -120,6 +120,74 @@ func TestGenerateUIBlocksRespectsWhitelist(t *testing.T) {
 	}
 }
 
+// 回归：UI Block 对外形状必须与前端组件一致（block_type + 顶层字段），
+// 此前发 {type, props, data} 导致前端全部落入「暂不支持此 UI Block」。
+func TestGenerateUIBlocksFlatSerializationMatchesFrontend(t *testing.T) {
+	artifacts := []contract.ExecutionArtifact{
+		{ArtifactID: "a1", RouteID: "GET:/items", HTTPStatus: 200, DurationMs: 12, CreatedAt: time.Now()},
+	}
+	blocks := agent.GenerateUIBlocks("执行完成", artifacts, nil, time.Now())
+	byType := map[contract.BlockType]contract.UIBlock{}
+	for _, b := range blocks {
+		byType[b.Type] = b
+	}
+	check := func(bt contract.BlockType, wantKeys ...string) {
+		b, ok := byType[bt]
+		if !ok {
+			t.Fatalf("缺少块类型 %s", bt)
+		}
+		view, ok := contract.SerializeBlock(b).(map[string]any)
+		if !ok {
+			t.Fatalf("块 %s 序列化不是对象", bt)
+		}
+		if view["block_type"] != string(bt) {
+			t.Fatalf("块 %s 的 block_type 错误: %v", bt, view["block_type"])
+		}
+		if _, nested := view["data"]; nested && bt != contract.BlockA2UI {
+			// a2ui 允许保留 data/generated_at；其余块不得再嵌套 data。
+			if bt != contract.BlockText {
+				t.Fatalf("块 %s 不应再嵌套 data，实际键: %v", bt, view)
+			}
+		}
+		for _, k := range wantKeys {
+			if _, ok := view[k]; !ok {
+				t.Fatalf("块 %s 缺少前端期望的顶层字段 %q，实际: %v", bt, k, view)
+			}
+		}
+		// 往返：Marshal 后 Unmarshal 应还原类型与 Data。
+		raw, err := contract.Marshal(b)
+		if err != nil {
+			t.Fatalf("块 %s 序列化失败: %v", bt, err)
+		}
+		var back contract.UIBlock
+		if err := contract.Unmarshal(raw, &back); err != nil {
+			t.Fatalf("块 %s 反序列化失败: %v", bt, err)
+		}
+		if back.Type != bt {
+			t.Fatalf("块 %s 往返后类型丢失: %q", bt, back.Type)
+		}
+		if err := contract.ValidateUIBlock(back); err != nil {
+			t.Fatalf("块 %s 往返后校验失败: %v", bt, err)
+		}
+	}
+	check(contract.BlockText, "content", "format")
+	check(contract.BlockMetric, "metrics")
+	check(contract.BlockTable, "columns", "rows", "total", "page", "page_size")
+	check(contract.BlockTimeline, "events")
+	check(contract.BlockA2UI, "components", "version", "surface_id")
+	// data_table columns 必须是对象数组（含 key/label），此前发字符串数组前端无法渲染列头。
+	table := byType[contract.BlockTable]
+	view := contract.SerializeBlock(table).(map[string]any)
+	cols, _ := view["columns"].([]any)
+	if len(cols) == 0 {
+		t.Fatal("data_table columns 为空")
+	}
+	first, ok := cols[0].(map[string]any)
+	if !ok || first["key"] == nil || first["label"] == nil {
+		t.Fatalf("data_table columns 形状错误（应为 {key,label} 对象数组）: %v", cols[0])
+	}
+}
+
 func TestCollectorSSEAndPagination(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("cursor") != "" || r.URL.Query().Get("page") != "" {
@@ -334,11 +402,94 @@ func newFakeLLM(t *testing.T, responses ...string) (*fakeLLM, *httptest.Server) 
 		if idx >= len(fake.responses) {
 			idx = len(fake.responses) - 1
 		}
+		// 适配流式优先的模型适配层：请求带 stream=true 时返回 SSE 分片帧，
+		// 把同一条非流式响应拆成 delta 帧（content/tool_calls/reasoning_content），
+		// 使聚合结果与非流式完全一致；非流式请求仍返回原 JSON。
+		if body["stream"] == true {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, toStreamFrames(fake.responses[idx]))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, fake.responses[idx])
 	}))
 	t.Cleanup(srv.Close)
 	return fake, srv
+}
+
+// toStreamFrames 把一条非流式 chat/completions 响应拆成 SSE delta 帧。
+// 工具调用按 OpenAI 流式协议分片（首片带 id/name，后续只带 arguments 增量），
+// 内容响应额外混入一段 reasoning_content 以便验证思考转发。
+func toStreamFrames(nonStream string) string {
+	var decoded struct {
+		Model   string `json:"model"`
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage map[string]any `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(nonStream), &decoded); err != nil || len(decoded.Choices) == 0 {
+		return "data: [DONE]\n\n"
+	}
+	choice := decoded.Choices[0]
+	var b strings.Builder
+	frame := func(delta map[string]any) {
+		payload := map[string]any{"choices": []any{map[string]any{"delta": delta}}}
+		if decoded.Model != "" {
+			payload["model"] = decoded.Model
+		}
+		raw, _ := json.Marshal(payload)
+		b.WriteString("data: ")
+		b.Write(raw)
+		b.WriteString("\n\n")
+	}
+	// 思考分片：独立 delta，验证 thought_emitted 转发（字段 token）。
+	frame(map[string]any{"reasoning_content": "正在分析请求…"})
+	if len(choice.Message.ToolCalls) > 0 {
+		for i, tc := range choice.Message.ToolCalls {
+			args := tc.Function.Arguments
+			if args == "" {
+				args = "{}"
+			}
+			half := len(args) / 2
+			frame(map[string]any{"tool_calls": []any{map[string]any{
+				"index": i, "id": tc.ID, "type": tc.Type,
+				"function": map[string]any{"name": tc.Function.Name, "arguments": args[:half]},
+			}}})
+			frame(map[string]any{"tool_calls": []any{map[string]any{
+				"index": i,
+				"function": map[string]any{"arguments": args[half:]},
+			}}})
+		}
+	} else if choice.Message.Content != "" {
+		frame(map[string]any{"content": choice.Message.Content})
+	}
+	if decoded.Usage != nil {
+		payload := map[string]any{
+			"choices": []any{map[string]any{"finish_reason": choice.FinishReason, "delta": map[string]any{}}},
+			"usage":   decoded.Usage,
+		}
+		if decoded.Model != "" {
+			payload["model"] = decoded.Model
+		}
+		raw, _ := json.Marshal(payload)
+		b.WriteString("data: ")
+		b.Write(raw)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("data: [DONE]\n\n")
+	return b.String()
 }
 
 func (f *fakeLLM) count() int {
@@ -435,18 +586,26 @@ func TestRunnerToolCallingExecutesThroughFacade(t *testing.T) {
 		t.Fatalf("工具集未按可达能力注册: %+v", body["tools"])
 	}
 	mu.Lock()
-	hasIteration, hasUI := false, false
+	hasIteration, hasUI, hasThought := false, false, false
 	for _, typ := range events {
 		switch typ {
 		case contract.EventAgenticIteration:
 			hasIteration = true
 		case contract.EventUIBlockEmitted:
 			hasUI = true
+		case contract.EventThoughtEmitted:
+			hasThought = true
 		}
 	}
 	mu.Unlock()
 	if !hasIteration || !hasUI {
 		t.Fatalf("事件序列不完整 iteration=%v ui=%v", hasIteration, hasUI)
+	}
+	// 回归（思考流）：Generate 内部走流式时，reasoning_content 分片必须逐片转发为
+	// thought_emitted。此前图用 Invoke 只调 Generate、转发写在 Stream 里永不触发，
+	// 且 gate 整段回放用 text 字段前端读不到，思考面板恒为空白。
+	if !hasThought {
+		t.Fatalf("缺少 thought_emitted 事件（流式思考未转发）: %v", events)
 	}
 }
 
