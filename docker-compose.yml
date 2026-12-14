@@ -1,28 +1,30 @@
 services:
-  lui-backend:
+  lui-go:
     build:
       context: .
-      dockerfile: backend/Dockerfile
-    container_name: lui-backend
+      dockerfile: Dockerfile
+    container_name: lui-go
     restart: unless-stopped
     environment:
-      LUI_DEBUG: "false"
+      LUI_WORKSPACE_DIR: /app/workspace
       LUI_DB_PATH: /app/workspace/lui.db
+      LUI_CHECKPOINT_DB_PATH: /app/workspace/checkpoints.db
       LUI_MCP_API_TOKEN: ${LUI_MCP_API_TOKEN:-}
-      LUI_OUTBOUND_HOST_ALLOWLIST: ${LUI_OUTBOUND_HOST_ALLOWLIST:-sample-fastapi,sample-node,localhost,127.0.0.1}
-      LLM_KEY: ${LLM_KEY:?请显式配置 LLM_KEY}
+      LUI_SAFETY_DEFAULT_ACTION: confirm
+      LLM_KEY: ${LLM_KEY:-test-master-key}
       AGENT_MATCHBOX_HOME: /app/workspace/agent_matchbox
+      PORT: "6689"
     volumes:
-      - lui_workspace:/app/workspace
-      # ── 挂载外部项目源码（供 source_path 路径验证与 AST 发现使用）──
-      # 若目标项目源码位于宿主机，请取消下方注释并修改为实际路径：
-      # - /path/on/host/my-project:/app/projects/my-project:ro
-      # 若目标项目源码位于其他容器，可使用 Docker named volume 或相对路径：
-      # - my-project-src:/app/projects/my-project:ro
+      - go_workspace:/app/workspace
+      # 前端产物已编入镜像（internal/webui/static），无需挂载。
+      # 如需临时换 UI（不重建镜像），挂载任意含 index.html 的目录到此路径：
+      # - ./frontend/dist:/app/frontend_dist:ro
+      # 目标系统源码可选挂载（供 AST 建图使用）：
+      # - /path/on/host/project:/app/projects/my-project:ro
     ports:
       - "6689:6689"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6689/health').read()"]
+      test: ["CMD", "/app/lui-server", "healthcheck"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -35,7 +37,7 @@ services:
 
   sample-fastapi:
     build:
-      context: backend_for_test/fastapi_sample
+      context: ./backend_for_test/fastapi_sample
       dockerfile: Dockerfile
     container_name: sample-fastapi
     restart: unless-stopped
@@ -50,7 +52,7 @@ services:
 
   sample-node:
     build:
-      context: backend_for_test/node_sample
+      context: ./backend_for_test/node_sample
       dockerfile: Dockerfile
     container_name: sample-node
     restart: unless-stopped
@@ -64,4 +66,4 @@ services:
       start_period: 10s
 
 volumes:
-  lui_workspace:
+  go_workspace:

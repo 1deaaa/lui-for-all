@@ -1,0 +1,124 @@
+name: Go 1.27 后端验证
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: "."
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go 1.27.3
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: "go.mod"
+
+      - name: 版本与依赖
+        run: |
+          go version
+          go env GOTOOLCHAIN
+          go mod verify
+          test -s default.pgo && echo "PGO profile 已就位"
+
+      - name: 格式检查
+        run: |
+          unformatted="$(gofmt -l ./cmd ./internal)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未格式化:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: 静态检查
+        run: go vet ./...
+
+      - name: 现代性检查（Go 1.26 go fix modernizers）
+        run: |
+          out="$(go fix -diff ./... 2>&1 || true)"
+          echo "$out"
+          if echo "$out" | grep -qE '^\+---|^@@'; then
+            echo "存在可自动现代化的代码，请运行 go fix"
+            exit 1
+          fi
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v2.15.0
+          working-directory: "."
+          args: --timeout=5m
+
+      - name: 构建（含 PGO）
+        run: go build -trimpath ./...
+
+      # 产物是 go:embed 的源目录，缺失会让构建失败；这里同时守住 20 MB 预算与
+      # "assets/ 即 bundler 产物"这条缓存契约（契约变了要人工确认，不能让资源被缓存一年）。
+      - name: 内嵌前端产物自检
+        run: go test -count=1 -run 'TestEmbeddedProductWithinBudget|TestBundledAssetsAreImmutable' -v ./internal/webui/
+
+      - name: 单体 exe 构建
+        run: |
+          go build -trimpath -ldflags='-s -w' -o /tmp/lui-for-all ./cmd/server
+          size="$(stat -c%s /tmp/lui-for-all)"
+          echo "单体 exe: $size 字节"
+          if [ "$size" -gt 60000000 ]; then
+            echo "单体 exe 体积异常（>60MB），请检查是否误把 sourcemap 编入"
+            exit 1
+          fi
+
+      - name: 构建 GOAMD64=v3 变体
+        run: GOAMD64=v3 go build -trimpath -o /tmp/lui-v3 ./cmd/server
+
+      - name: 单元 / 契约 / 集成测试（竞态检测）
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: 覆盖率摘要
+        run: go tool cover -func=coverage.out | tail -n 1
+
+      - name: MCP 协议自检
+        run: go run ./cmd/mcpverify
+
+      - name: 端点契约数量校验
+        run: |
+          count="$(go run ./cmd/server routes | grep -c '"method"')"
+          echo "端点数: $count"
+          # 90 = 87 业务 + 11 legacy sessions 中与业务重叠部分以外的净增，
+          # 以 Routes() 实际输出为准；数字变化必须同步 API_REFERENCE.md。
+          if [ "$count" != "90" ]; then
+            echo "端点数变化时必须同步更新 API_REFERENCE.md"
+            exit 1
+          fi
+
+      - name: 容器镜像构建
+        run: docker build -t lui-for-all-go:ci .
+
+  gui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: "."
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: "go.mod"
+      - name: 安装 GUI 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev
+      - name: 构建 Fyne 管理台
+        run: CGO_ENABLED=1 go build -tags gui -trimpath -o /tmp/matchbox-gui ./cmd/matchbox-gui

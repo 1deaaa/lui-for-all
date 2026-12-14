@@ -1,217 +1,30 @@
-# 包含密钥文件 绝对禁止去掉此项。
+/bin/
+/workspace/
+coverage.out
+*.test
+*.wal
 .env
-# 显式声明：后端全局配置与 Matchbox 运行密钥文件都不入库
-backend/.env
-workspace/agent_matchbox/.env
-backend/app/llm/agent_matchbox/.env
-# 登录密码文件
-workspace/password.txt
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
-*.sln
-product-video/
-# C extensions
-*.so
+*.env
+!.env.example
+/dist/
+/.golangci-cache/
 
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
-
-# PyInstaller
-#  Usually these files are written by a python script from a build system
-#  and contain the configuration for a builder/installer
-*.manifest
-*.spec
-
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
-
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.hypothesis/
-.pytest_cache/
-cover/
-
-# Translations
-*.mo
-*.pot
-
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
-
-# Flask stuff:
-instance/
-.webassets-cache
-
-# Scrapy stuff:
-.scrapy
-
-# Sphinx documentation
-docs/_build/
-
-# PyBuilder
-.pybuilder/
-target/
-
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# IPython
-profile_default/
-ipython_config.py
-
-# pyenv
-#   For a library or package, you might want to ignore these files since the Python version is
-#   controlled by the user. For a specific project, you may want to check these in.
-# .python-version
-
-# pipenv
-#   According to pypa/pipenv#598, it is recommended to include Pipfile.lock in version control.
-#   However, in case of collaboration, if having platform-specific dependencies or dependencies
-#   having no cross-platform support, pipenv may install dependencies that don't work, or even
-#   fail to install them. In that case, the lock file should be added to .gitignore.
-#Pipfile.lock
-
-# poetry
-#   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
-#   poetry.lock
-#   .venv
-
-# pdm
-#   Similar to Pipfile.lock, it is generally recommended to include pdm.lock in version control.
-#pdm.lock
-#   .pdm-python
-#   .pdm-build/
-
-# PEP 582; used by e.g. github.com/fannheyward/coc-pyright
-__pypackages__/
-
-# Celery stuff
-celerybeat-schedule
-celerybeat.pid
-
-# SageMath parsed files
-*.sage.py
-
-# Environments
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
-# Spyder project settings
-.spyderproject
-.spyproject
-
-# Rope project settings
-.ropeproject
-
-# mkdocs documentation
-/site
-
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
-# Pyre type checker
-.pyre/
-
-# pytype static type analyzer
-.pytype/
-
-# Cython debug symbols
-cython_debug/
-
-# PyCharm
-.idea/
-
-# Node.js
-node_modules/
-dist/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-.pnpm-debug.log*
-.npm/
-
-# Vite
-.vite/
-
-# Frontend env
-.env.local
-.env.*.local
-
-# Databases
-*.db
-*.sqlite3
-*.sqlite3-journal
-*.sqlite3-shm
-*.sqlite3-wal
-
-# Project specific
-backendfortest/
-proj_for_test/
-workspace/
-sse_debug.log
-*.log
-
-# backend_for_test sample runtime/build artifacts (do not sync)
-backend_for_test/**/.env
-backend_for_test/**/.env.*
-backend_for_test/**/obj/
-backend_for_test/**/bin/
-backend_for_test/**/.nuget/
-backend_for_test/**/packages/
+# 前端源码入仓，编译产物不入仓（内嵌 static 由 make assets 生成）
+frontend/dist/
+frontend/node_modules/
 backend_for_test/**/node_modules/
-backend_for_test/**/vendor/
-backend_for_test/**/.bundle/
-backend_for_test/**/.vs/
-backend_for_test/**/.vscode/
-backend_for_test/**/.idea/
+backend_for_test/**/obj/
+backend_for_test/**/__pycache__/
+internal/webui/static/
 
-# backend manual script logs
-backend/scripts/manual/logs/*
+# Python 历史工程已收纳至 legacy/python/，本地保留但不入库（保留 Git 历史即可追溯）
+legacy/
 
-# Go 重写工作区（Python 版改名前的本地准备，不入库；# 须转义否则被当注释）
-\#go/
-.gitea/workflows/go-ci.yml
+# 密钥文件绝不入库（原版 .gitignore 遗漏了这一项）
+matchbox_key.yaml
+**/matchbox_key.yaml
+password.txt
+*.db
 
-# OS
-.DS_Store
-Thumbs.db
-agent-matchbox/.git
-.codepilot-uploads/
+# GUI 构建产物
+*.exe
