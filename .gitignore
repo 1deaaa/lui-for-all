@@ -206,6 +206,10 @@ backend_for_test/**/.idea/
 # backend manual script logs
 backend/scripts/manual/logs/*
 
+# Go 重写工作区（Python 版改名前的本地准备，不入库；# 须转义否则被当注释）
+\#go/
+.gitea/workflows/go-ci.yml
+
 # OS
 .DS_Store
 Thumbs.db

@@ -2766,10 +2766,10 @@ MCP endpoints are mounted at the `/mcp` path, using [FastMCP](https://github.com
 Configured via the `LUI_MCP_API_TOKEN` environment variable as a static Bearer Token.
 
 - Request header: `Authorization: Bearer <token>`
-- When no Token is configured, the MCP endpoint is completely blocked (returns 401)
+- When no Token is configured, the MCP endpoint is completely blocked (returns 401 in the Go implementation)
 - Token can be configured in the admin dashboard's "System Settings" page, or by directly setting `LUI_MCP_API_TOKEN` in `workspace/.env`
 
-> ⚠️ **Security Prerequisite**: MCP is a fully automatic channel without interactive approval. Before use, you must switch the "Default Action" to "Allow All" (`safety_default_action=allow`) in "System Settings". Without `allow`, MCP `chat` is rejected; with `allow`, write operations are auto-approved (including `critical`). Writes skipped in non-`allow` mode are resumed as rejected and require the built-in chat UI for approval. MCP executions do not write `HttpExecution` audit rows.
+> ⚠️ **Security Prerequisite (Go implementation)**: MCP is **not** a fully automatic bypass channel. `safety_default_action=allow` is rejected at settings-save time and again at MCP call time; the server policy matrix is the sole authority and write operations still go through the approval gate. Disable approval only by changing server-side policy, never via a runtime flag. MCP executions write the same audit rows as HTTP/SSE entries.
 
 ### 9.3 Available Tools
 
@@ -2795,7 +2795,7 @@ Configured via the `LUI_MCP_API_TOKEN` environment variable as a static Bearer T
 
 ```env
 LUI_MCP_API_TOKEN=your-secret-token-here
-LUI_SAFETY_DEFAULT_ACTION=allow
+LUI_SAFETY_DEFAULT_ACTION=confirm
 ```
 
 **Claude Desktop Configuration Example** (`claude_desktop_config.json`):
