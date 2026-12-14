@@ -1,102 +1,77 @@
-# LUI-for-All 贡献指南
+# 贡献指南
 
-欢迎来到 LUI-for-All。
+感谢参与 `LUI-for-All`。提交代码前请先阅读 [AGENTS.md](AGENTS.md)，了解当前 Go 主线的分层边界与架构不变量。
 
-如果你愿意让更多系统可以被自然语言可靠地操作，这个项目非常需要你的贡献。我们会尽量把规则讲清楚，让你可以快速开始并且少踩坑。
+> **主线说明**：当前活跃开发主线为根目录的 **Go 1.27 后端**（`cmd/` + `internal/`）与 **Vue 3 / TypeScript 前端**（`frontend/`）。`legacy/python/` 为早期历史归档，不再接受新功能或修复。
 
-## 先看重点
+---
 
-当前最优先的工作是：扩展更多后端框架适配器。
+## 1. 开发环境准备
 
-原因很简单：发现链路已经稳定在 OpenAPI + AST 双轨上，新增适配器会直接扩大可接入系统范围，收益最大。
+- **Go**：1.27+
+- **Node.js / pnpm**（涉及前端时）：Node.js `^20.19.0 || >=22.12.0`，`pnpm` 10+
+- **golangci-lint**（可选，推荐）：用于运行 `make lint`
+- **CGO / 图形库**（仅修改 `cmd/matchbox-gui` 时需要）
 
-## 已适配与待适配
-
-说明：
-- 已适配：仓库内已有稳定适配器，且有代表样例参与回归测试。
-- 待适配：暂未有稳定适配器或仅部分语法覆盖。
-
-### 已适配（欢迎继续增强精度）
-
-| 语言 | 已适配框架/风格 |
-|---|---|
-| Python | FastAPI, Flask, Sanic, Starlette, Litestar, aiohttp, Bottle, Quart, Django URLConf |
-| Node.js / TypeScript | NestJS, Express, Fastify, Koa Router, Hono, Elysia, Restify, Node native imperative dispatch |
-| Java | Spring Boot, Spring MVC |
-| C# / .NET | ASP.NET Core Attribute Controller, Minimal API |
-| Go | Gin, Echo, Fiber, Chi（含基础 net/http 模式） |
-
-### 待适配（优先级高）
-
-| 语言 | 待适配方向 |
-|---|---|
-| Ruby | Rails routes.rb, Sinatra |
-| PHP | Laravel routes/web.php & routes/api.php, Slim |
-| Java | Quarkus, Micronaut（JAX-RS/注解变体） |
-| .NET | MVC 约定式路由的更完整覆盖 |
-| Go | 更复杂 net/http + mux 组合路由 |
-| Node.js | hapi 等未覆盖 DSL 变体 |
-
-## 除了框架适配，还很值得贡献的点
-
-1. AST 提取准确率
-- 减少误提取和漏提取，尤其是跨文件、嵌套路由、前缀拼接场景。
-
-2. 提取性能
-- 优化大仓库扫描性能、缓存命中率、并发策略，减少重复扫描。
-
-3. OpenAPI 与 AST 对齐
-- 处理参数风格差异、prefix 合并、模糊匹配边界，提升 route_id 命中率。
-
-4. 示例项目质量
-- 完善 backend_for_test 下样例，让路由函数有真实行为，便于回归和演示。
-
-5. 测试体系
-- 扩展代表样例测试、回归测试、失败场景测试，保证新增适配器可持续维护。
-
-6. 文档与国际化
-- 同步维护中英日文档，减少口径漂移。
-
-7. 可观测性与安全
-- 提升发现链路日志可读性、异常诊断信息、审计与安全策略说明。
-
-## 适配器贡献最短路径
-
-1. 在 backend/app/discovery/adapters 下新增适配器文件。
-2. 继承 FrameAdapter 并至少实现：
-- can_handle(source_path)
-- get_tree_sitter_query()
-- _extract_routes_from_tree(...)
-3. 在 backend/app/discovery/adapters/__init__.py 的 _REGISTRY 注册。
-4. 在 backend_for_test 增加或更新代表样例。
-5. 运行回归测试并确保通过。
-
-## 建议的本地验证命令
-
-在 backend 目录执行：
+常用本地验证命令：
 
 ```bash
-C:/APP/conda/envs/llm/python.exe -m pytest test/test_route_extractor_representative_samples.py test/test_adapter_registry_metadata.py -q
+make fmt            # 格式化 ./cmd 与 ./internal
+make vet            # go vet ./...
+make lint           # go vet + golangci-lint run ./...
+make test           # 全量单元测试
+make race           # 竞态检测（需 CGO_ENABLED=1）
+make assets         # 构建前端并输出到 internal/webui/static
+make static-verify  # 校验内嵌前端体积预算与不可变契约
 ```
 
-如果你改了发现链路缓存相关逻辑，也建议加跑：
+---
+
+## 2. 推荐贡献方向
+
+### 2.1 新增或增强源码路由适配器（最高优先级）
+
+当前 `internal/build/adapters.go` 通过 6 类纯 Go 适配器覆盖主流后端框架：
+
+| 适配器名 | 覆盖语言与框架/风格 | 对应示例（`backend_for_test/`） |
+|---|---|---|
+| `python_decorator` | Python 装饰器路由（FastAPI、Flask 等） | `fastapi_sample` |
+| `django_urlconf` | Django `urlpatterns` / `include()` 跨文件路由 | `django_sample` |
+| `java_spring` | Java Spring Boot / Spring MVC 注解路由 | `springboot_sample` |
+| `aspnet_core` | C# ASP.NET Core Attribute Controller / Minimal API | `aspnetcore_sample` |
+| `nodejs_typescript` | Express / Fastify / NestJS 等 JS/TS 路由 | `node_sample`、`node_native_sample` |
+| `go_web` | Gin / Echo / Fiber / Chi / `net/http` | `go_gin_sample` |
+
+**待扩展方向**：Ruby（Rails / Sinatra）、PHP（Laravel / Slim）、Rust（Axum / Actix）、Java（Quarkus / Micronaut）、以及现有框架在跨文件前缀拼接、嵌套路由与复杂参数绑定上的精度提升。
+
+**新增适配器步骤**：
+1. 在 `internal/build/` 中实现 `FrameAdapter` 接口（定义见 `internal/build/adapter.go`）：
+   - `Name() string`
+   - `CanHandle(ctx context.Context, file SourceFile) bool`
+   - `Extract(ctx context.Context, files []SourceFile) ([]RouteSnippet, error)`
+   - 若框架存在跨文件路由拼接（如 Django `include()`），可额外实现 `ProjectAdapter` 接口的 `ExtractProject(ctx context.Context, src SourceRef) ([]RouteSnippet, error)`。
+2. 在 `internal/build/adapters.go` 的 `DefaultRegistry()` 中注册新适配器；若引入新语言扩展名，同步更新 `sourceExts`。保持**纯 Go、无 CGO 依赖**。
+3. 适配器只负责**语法定位**（提取方法、路径、行范围、完整代码块与证据），不要在适配器内耦合 LLM 或执行逻辑。
+4. 在 `backend_for_test/` 新增或复用代表样例，并在 `internal/build/` 补充提取与回归测试。
+5. 运行验证：
 
 ```bash
-C:/APP/conda/envs/llm/python.exe -m pytest test/test_semantic_ingestor_cache_reuse.py -q
+go test -count=1 -v ./internal/build/...
 ```
 
-## PR 友好清单
+### 2.2 其他高价值方向
 
-提交前建议自查：
+- **OpenAPI 与源码片段对齐**：提升路径参数风格归一化、前缀合并与 `route_id` 匹配准确率。
+- **前端与受控 UI Block**：改进 `frontend/` 交互体验，或扩展白名单 UI Block（须同步更新 `internal/contract/uiblock.go`、前端受控渲染组件及 `API_REFERENCE.md`，严禁 `v-html` 或任意脚本渲染）。
+- **执行与安全边界测试**：补充权限、策略分级、审批中断/恢复、幂等去重、脱敏与 WAL 故障恢复测试。
+- **桌面配置台 `cmd/matchbox-gui`**：改进 Fyne 界面体验（必须保留 `//go:build gui` 标签，并用 `make gui && make gui-test` 验证）。
 
-- 变更目标清晰，避免一次 PR 混入无关改动。
-- 新增/修改适配器时，同步补充样例或测试。
-- 文档与代码口径一致，尤其是“已适配”和“理论可迁移”要分开写。
-- 不引入与任务无关的大范围重排。
+---
 
-## 历史路径说明
+## 3. 提交 PR 前自检清单
 
-旧路径 backend/app/discovery/adapters/CONTRIBUTING.md 仍保留为兼容入口；
-根目录 CONTRIBUTING.md 是当前推荐维护的主文档。
-
-感谢你的投入，欢迎随时提 PR。
+- [ ] **范围清晰**：单个 PR 只解决一个明确问题，不混入无关重构或格式化噪声。
+- [ ] **遵守架构不变量**：未破坏建图/执行解耦、未绕过 `execution.Facade`、未绕过 `store.Facade` 写 WAL。
+- [ ] **同步接口文档**：若增删改了任意 HTTP 路由、MCP 工具、请求/响应字段、SSE 事件或 UI Block，已在同一 PR 中同步更新 [API_REFERENCE.md](API_REFERENCE.md) 与 `internal/httpserver/router.go` 中的 `Routes()`。
+- [ ] **前端产物校验**：若修改了 `frontend/`，已执行 `make assets && make static-verify` 通过体积预算与契约检查（注意 `internal/webui/static/` 不入仓）。
+- [ ] **测试与规范**：新增代码注释使用简体中文；新增或修改的逻辑均附带验证真实行为的测试，且 `make fmt && make vet && make test` 全部通过；未破坏 `CGO_ENABLED=0` 主服务构建。

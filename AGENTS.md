@@ -1,107 +1,158 @@
-# AGENTS.md — AI 协作规范
+# AGENTS.md — 工程架构与 AI 协作规范
 
-本文件为所有 AI（含 Kilo 及其他编码 Agent）在本仓库工作时的强制规范。除本文件外，请同时遵守全局 `~/.config/kilo/AGENTS.md`。
-
----
-
-## 1. API 端点文档同步（强制 · 最高优先级）
-
-### 1.1 唯一事实来源
-
-`API_REFERENCE.md` 是本项目**所有 HTTP 端点的唯一事实来源（Single Source of Truth）**，英文版单一文档，内部用醒目注释 banner 分为两部分：
-
-- **Part A — Chat Endpoints**（`/api/chat/*`）：自定义 GUI 接入接口。
-- **Part B — Management Endpoints**（`/api/*` 中除 `/api/chat` 外的全部、`/mcp`、`/health`）：项目管理、认证、角色画像、审计、审批、设置、LLM 模型管理、MCP 协议。
-
-### 1.2 强制同步规则
-
-> 🔴 **任何 AI 或开发者只要对任意端点进行了新增、删除或修改，就必须在同一次变更中同步更新 `API_REFERENCE.md`。没有例外。**
-
-"端点增删改"包括但不限于：
-
-- 新增或删除一个 HTTP 路由（含聊天端点与管理端点，含 MCP tool）；
-- 修改端点的 **路径 / HTTP 方法 / 认证方式 / 传输方式（JSON / SSE）**；
-- 修改 **请求体字段、查询参数、路径参数**（新增、删除、改名、改类型、改必填、改默认值）；
-- 修改 **响应字段、状态码、错误码、响应模型**；
-- 新增、删除或修改 **SSE 事件类型**（Part A 第 4 节）或其 payload schema；
-- 新增、删除或修改 **UI Block 类型**（Part A 第 5 节白名单）；
-- 修改端点所属源码文件路径（文档中 `Source:` 标注）。
-
-### 1.3 执行清单（改完代码后逐项确认）
-
-1. 定位变更涉及的端点属于 **Part A** 还是 **Part B**（按命名空间判断）。
-2. 更新对应章节的「Endpoint Overview」总览表。
-3. 更新对应「Detailed Endpoint Description」小节（请求/响应/参数/错误码/示例）。
-4. 若涉及请求或响应模型，同步更新「Request/Response Models」表。
-5. 若涉及 SSE 事件或 UI Block，同步更新 Part A 第 4 / 第 5 节。
-6. 自检：文档描述与 `backend/app/api/*.py`、`backend/app/mcp/server.py` 中的实际路由定义是否完全一致。
-
-### 1.4 禁止行为
-
-- ❌ 禁止只改代码不改文档。
-- ❌ 禁止新建其他 API 文档文件来替代 `API_REFERENCE.md`（保持单一文档）。
-- ❌ 禁止把 `API_REFERENCE.md` 拆分回多个语言版本或多份文件。
-- ❌ 禁止删除或弱化 Part A / Part B 之间的 banner 注释分隔。
+本文档定义 `LUI-for-All` 当前主线代码库的真实边界、架构不变量、变更检查清单与验证要求。所有在本仓库中修改代码、重构架构或新增功能的 AI 与开发者必须遵守。
 
 ---
 
-## 2. 后端分层架构不变量（建图阶段与执行阶段）
+## 1. 仓库定位与主线范围
 
-### 2.1 顶层边界
+- **当前主线**：Go 1.27 单体后端（`cmd/` + `internal/`）+ Vue 3 / TypeScript 前端（`frontend/`，构建后通过 `go:embed` 编入 `internal/webui/static`）。
+- **可选桌面端**：`cmd/matchbox-gui`（Fyne v2），使用 `//go:build gui` 标签与主服务隔离。默认构建与 CI **不得**引入 CGO / OpenGL / GUI 依赖。
+- **历史归档**：`legacy/python/` 为早期 Python 版本，仅作行为对照的只读参考。**禁止**在 `legacy/` 中开发新功能或将其接入主线构建。
+- **示例目标系统**：`backend_for_test/` 存放多语言样例后端（FastAPI / Django / Express / Node Native / Spring Boot / ASP.NET Core / Go Gin），用于回归测试与 Docker 演示。
 
-本项目后端必须明确分为两个阶段，二者通过版本化的数据契约连接：
+---
 
-- **建图阶段（Build/Discovery）**：从 OpenAPI、源码 AST、路由表、语义证据以及未来的反编译结果中发现路由和能力，生成可持久化、可追踪、可复现的 `RouteMap` 与 `CapabilityGraph`。
-- **执行阶段（Execution）**：接收用户意图，基于指定版本的 `RouteMap` 与 `CapabilityGraph` 形成候选计划，经过参数绑定、策略校验和审批后，通过传输适配器产生外部结果、运行时事件、审计记录和 UI Block。
+## 2. 目录地图与包职责
 
-执行阶段只能依赖建图阶段产出的版本化契约，不得直接读取源码、AST 节点、反编译文本或绑定某一个发现器的内部对象。未来增加发现来源时，应增加输入适配器或证据提供者，不得把来源特有逻辑泄漏到执行层。
+修改代码前先定位归属包，禁止跨层堆砌逻辑：
 
-当前运行时的主图位于 `backend/app/graph`；`backend/app/orchestrator` 仅作为过渡兼容层。新功能不得继续向已失效的旧阶段节点添加业务逻辑；要替换或删除兼容层时，必须同时迁移调用方、持久化处理和测试。
+| 路径 | 职责 |
+|---|---|
+| `cmd/server` | 主服务入口，提供 `serve / healthcheck / probe / routes / version` 子命令与全部依赖装配 |
+| `cmd/matchbox-gui` | LLM 配置桌面管理台（`-tags gui`），与 `cmd/server` 共享 `internal/matchbox` |
+| `cmd/mcpverify` | MCP 协议连通性与工具契约验证 CLI |
+| `cmd/migrate` | 历史数据迁移至 WAL 的 CLI 工具 |
+| `internal/contract` | **跨阶段版本化数据契约**：`RouteMap`、`CapabilityGraph`、`TaskRun`、`TaskEvent`、`Approval`、`Policy`、`Failure`、稳定 ID/版本规则与 UI Block 白名单校验 |
+| `internal/build` | **建图阶段**：OpenAPI 抓取/解析、6 类纯 Go 源码路由适配器（`adapters.go`）、语义分析（LLM + 确定性规则兜底）与项目上下文生成 |
+| `internal/agent` | **执行编排主线**：基于 `github.com/cloudwego/eino` 的 Agentic Loop（`seed → director/rule_plan → gate → tools → observe → finalize`）、检查点中断与恢复 |
+| `internal/runtime` | 离线/无 LLM 时的确定性规则编排器（`Orchestrator` / `RulePlanner`）、`TaskRunManager` 与事件发射器 |
+| `internal/execution` | **统一执行门面（`Facade`）**：契约与参数绑定、权限与策略判定（`PolicyFacade`）、审批门（`ApprovalGate`）、幂等去重、传输适配器（`HTTPTransport`）、响应脱敏与落账 |
+| `internal/policy` | 安全等级分类器（只读/软写/硬写/高危） |
+| `internal/app` | **单一应用服务（`Service`）与双通道鉴权（`AuthService`）**：统一协调建图、执行、会话、项目、角色画像与审批 |
+| `internal/store` | **单一持久化门面（`Facade`）**：所有状态变更经 `Apply(Command)` 写入；`store/wal` 为生产 WAL 引擎，`store/memory` 为测试引擎 |
+| `internal/httpserver` | HTTP / SSE 入口薄适配层（管理 API、`/api/chat/*`、`/api/sessions/*` 兼容层、`/docs` / `/openapi.json`、SPA 挂载） |
+| `internal/mcp` | MCP Streamable HTTP 入口（`/mcp`、`/mcp/`、`/mcp/sse`）及 5 个标准工具，复用 `app.Service` |
+| `internal/llm` | LLM HTTP 客户端、模型兼容层、探测、密钥加解密、Token 统计与用量回调 |
+| `internal/matchbox` | LLM 平台/模型/配额/用量配置中心（HTTP API 与 `matchbox-gui` 共享同一存储与 `Manager`） |
+| `internal/business` | 业务用户、点数扣费、授权与兑换逻辑（由 `cmd/server` 用量回调接入） |
+| `internal/webui` | `//go:embed all:static` 静态资源服务（含 `LUI_FRONTEND_DIST` 外置目录热覆盖、按需 gzip、ETag 与缓存策略） |
+| `internal/audit` / `internal/probe` / `internal/redact` / `internal/observability` / `internal/config` / `internal/jsonx` / `internal/clock` | 审计查询、目标接口可达性探测、敏感信息脱敏、OpenTelemetry/slog、环境变量与 `.env` 热加载、确定性 JSON 序列化、时钟抽象 |
+| `frontend/` | Vue 3.5 + TypeScript + Vite 8 + Pinia + Element Plus + ECharts + vue-i18n 前端工程（`pnpm`） |
 
-### 2.2 建图阶段约束
+---
 
-- 发现器必须通过稳定的适配器协议接入，并把“语法定位”和“语义解释”分开。AST 适配器可以提供节点范围、源码片段和结构化证据，但不得假定某一种框架是全局唯一实现。
-- 反编译只能作为新的建图输入或证据提供者。它不得改变执行器、策略层、审批协议或 API/MCP 入口的核心契约。
-- `route_id`、`capability_id`、RouteMap 版本和 CapabilityGraph 版本必须具有明确的稳定性规则。重建同一来源时，标识应保持稳定；真实身份发生变化时，必须提供显式迁移、别名或失效关系，不能静默生成全新身份。
-- `operation_id`、函数名、文件路径等发现结果中的可变字段只能作为显示名或证据，不能在没有迁移规则的情况下直接充当长期身份。
-- 每一份图产物必须包含来源指纹、版本、证据引用、置信度、生成时间和构建状态。版本必须不可变且全局唯一，不能依赖可能在同一秒内重复的时间戳作为唯一版本。
-- RouteMap 和 CapabilityGraph 的保存、状态发布和旧版本切换必须具有明确的事务边界。重新读取数据库时必须恢复完整的参数、响应和策略元数据，不能只恢复摘要字段。
-- 大型源码片段、模型原始结果和中间证据必须遵守敏感信息脱敏、访问控制、生命周期和清理策略；不得把一次建图的原始 LLM 输出无限期当作公开数据保存。
+## 3. 核心架构不变量（Hard Invariants）
 
-### 2.3 执行阶段约束
+改动任何功能或重构时，以下红线不可破坏：
 
-执行阶段应遵循以下不可绕过的顺序：
+### 3.1 建图阶段与执行阶段严格解耦
 
 ```text
-用户意图 -> 候选计划 -> 能力/参数绑定 -> 统一策略门面 -> 审批门 -> 传输适配器 -> 结果/事件/审计
+OpenAPI / 源码扫描 ──▶ internal/build ──▶ 版本化契约 (internal/contract) ──▶ internal/agent + internal/execution
 ```
 
-- LLM 只能产生候选意图、候选计划、候选参数和候选调用；LLM 返回的安全等级、工具选择或自然语言理由不能替代服务端权限、策略和审批判断。
-- HTTP、TCP、本地内存函数以及未来新增的传输方式都必须实现统一的执行门面。门面至少统一处理能力与路由身份、参数绑定、权限、安全策略、审批、超时、取消、重试、幂等键、追踪上下文、响应脱敏、执行 artifact、运行时事件和审计。
-- 传输适配器只负责协议握手、编码解码和传输错误映射，不得各自复制计划编排、策略判断、审批恢复、数据库落账或 UI 输出逻辑。
-- 所有可能产生外部副作用的调用必须携带可追踪且可复用的幂等标识。重试、网络超时、SSE 重连和 LangGraph interrupt 恢复都不能重复执行同一逻辑写入。
-- 只读调用也必须经过统一的身份、超时、追踪、脱敏和审计链路；“只读”只影响风险策略，不代表可以绕过执行门面。
-- 失败必须区分参数错误、策略拒绝、审批拒绝、传输失败、上游非成功响应、超时、取消和持久化失败，不能用一个通用成功/失败布尔值覆盖这些状态。
+- **执行层只认契约**：`internal/agent`、`internal/runtime`、`internal/execution`、`internal/app` 只能读取已发布或指定版本的 `RouteMap` 与 `CapabilityGraph`，**禁止**直接读取目标项目源码、扫描目录或耦合 `internal/build` 内部结构。
+- **语法定位与语义解释分离**：`internal/build` 中的框架适配器只负责定位路由与代码片段；语义补全走 `CapabilityAnalyzer`（有 LLM 时增强，无 LLM 或调用失败时必须平滑回退到确定性规则，不得阻塞建图）。
+- **标识与版本稳定**：`route_id`、`capability_id`、契约版本 ID 必须通过 `internal/contract` 的确定性规则生成；图产物保存与发布必须通过 `store.OpCommitGraph` / `store.OpSaveGraph` / `store.OpPublishGraph` 保持完整元数据，禁止只落摘要字段。
 
-### 2.4 运行状态、事件与持久化
+### 3.2 不可绕过的执行门面
 
-- `TaskRun` 是业务运行记录，负责表达任务生命周期、最终状态和可查询结果；LangGraph checkpoint 只负责可恢复的图状态，不能成为重启、多进程部署或审计的唯一事实来源。
-- `TaskEvent` 必须采用可排序、可去重的事件标识，并记录关键状态变化、审批决定、外部副作用意图和执行结果。即时 SSE/MCP 推送是传输方式，不等同于事件持久化。
-- `TaskRun`、checkpoint、`TaskEvent`、消息、审批和执行 artifact 必须定义一致的写入顺序、重试语义和恢复规则。任何入口恢复任务时，都必须能够根据持久化状态判断“尚未执行、执行中、已完成或结果未知”，而不是依赖进程内变量猜测。
-- 进程内 token 缓存、缓存字典、锁和内存 checkpointer 可以优化性能，但不能作为跨进程、重启后正确性的唯一保障；需要共享一致性的状态必须落到持久化或明确的分布式组件。
-- API、Chat、MCP 和 SSE 只是入口或传输层，必须复用同一应用服务、策略门面、执行门面和持久化协议，不能各自实现一套图调用后的落账与事件语义。
+所有面向目标业务系统的外部调用，无论读操作还是写操作，都必须经过 `internal/execution.Facade.Execute`，严格按以下顺序执行：
 
-### 2.5 安全与协议约束
+```text
+候选调用 ──▶ 契约/参数绑定 ──▶ 身份与可达性校验 ──▶ PolicyFacade ──▶ ApprovalGate ──▶ 幂等占用(Claim) ──▶ Transport.Do ──▶ 脱敏/事件/审计落账
+```
 
-- 所有执行请求都必须经过服务端身份认证、项目边界校验和策略判断；前端、MCP 客户端或 LLM 传入的“已批准”字段只能作为候选输入，不能直接授予权限。
-- A2UI/UI Block 必须继续使用服务端白名单 schema。禁止通过任何接口输出或执行任意 HTML、`script`、`javascript:`、`onclick`、`v-html`、`eval` 或模板表达式；新增 Block 类型必须同步更新协议、校验器、渲染器和 `API_REFERENCE.md`。
-- 审批协议必须只有一个规范的数据结构，并明确批准、拒绝、过期、撤销、恢复和重复提交的行为。兼容接口不得使用另一套无法映射的字段名或恢复方式。
-- 日志、事件、模型调用记录和执行 artifact 必须遵守最小披露原则。访问令牌、密码、Cookie、API key、完整请求体和敏感响应不得因调试日志或模型原始输出而泄露。
+- **LLM 不可信原则**：LLM（`internal/agent`）只能产出候选意图、候选工具调用与候选参数。LLM 返回的安全等级、前端/MCP 传入的“已批准”标记，均不能替代服务端的身份认证、项目边界校验、策略判定与审批检查。
+- **传输适配器纯粹性**：`execution.Transport` 实现（当前为 `HTTPTransport`）只做协议编码、网络传输与错误映射，不得掺杂策略判断、审批恢复、数据库写入或 UI 拼装。
+- **幂等与失败分类**：执行前必须通过 `Store.Claim` 占用幂等键，防止重试、SSE 重连或 Eino 中断恢复重复触发外部副作用；失败必须归类为 `contract.FailureKind`（参数错误、策略拒绝、审批拒绝、传输失败、上游错误、超时、取消、持久化失败），禁止用裸 `bool` 掩盖错误语义。
 
-### 2.6 演进规则
+### 3.3 单一编排主线、单一应用服务、单一持久化入口
 
-- 新协议能力优先扩展稳定的端口和适配器边界，不得让入口层、LLM 客户端或某个具体传输实现成为新的核心抽象。
-- 新增端点、MCP 工具、事件、UI Block、请求字段或响应字段时，必须同时更新 `API_REFERENCE.md`、模型校验、相关测试和兼容策略。
-- 涉及跨阶段的数据结构变更时，必须先定义版本、兼容读取、迁移和失效策略，再修改生产调用链。
-- 架构文档应区分“当前实现”“强制不变量”和“未来方向”，不得把尚未完成的 TCP、本地函数调用、反编译或分布式持久化写成已具备的能力。
-- 所有新增代码注释和文档字符串必须使用简体中文；测试必须验证真实行为，包括建图产物完整性、策略/审批分支、恢复去重、事件落账和传输适配器结果，而不只是导入或语法通过。
+- **编排主线**：生产环境由 `internal/agent.Runner`（CloudWeGo Eino 图）驱动，支持 `StatefulInterrupt` + `BatchResumeWithData` 审批挂起与恢复；未注入 LLM 时退化到 `internal/runtime.Orchestrator` / `rule_plan`。**禁止**引入第二套图编排框架，也**禁止**把新业务逻辑塞进只用于降级的 `RulePlanner`。
+- **入口薄化**：`internal/httpserver`（含 `/api/chat/*` 与 `/api/sessions/*` 兼容层）和 `internal/mcp` 都只是协议适配层，必须共用 `internal/app.Service`，禁止各入口自行实现任务状态机、审批流转或事件落账。
+- **持久化单一写入口**：所有核心状态变更必须走 `store.Facade` 对应的强类型方法 → `Engine.Apply(Command)` 写入 WAL。内存结构只是 WAL 的只读投影，不能当作跨重启事实来源。
+- **确定性去重**：事件 `DedupKey` 依赖稳定序列化，涉及指纹/去重键计算必须使用 `internal/jsonx.Marshal`（确定性键序），不得混用键序不稳定的序列化方式。
+- **共享配置域**：`internal/matchbox` 的配置与密钥由 `cmd/server` 与 `cmd/matchbox-gui` 共用同一个 `matchbox.Manager`；运行时可热修改的全局设置通过 `config.Config.Runtime()` / `ApplyRuntime()` 原子读写并同步写回 `workspace/.env`，避免数据竞争。
+
+### 3.4 安全与白名单输出
+
+- **UI Block 严格白名单**：所有输出到前端或 MCP 的 UI Block 必须通过 `internal/contract.ParseUIBlock` / `ValidateUIBlock`（当前仅允许 9 类 `BlockType` 与 6 类受控 A2UI 组件）。严禁输出或渲染任意 HTML、`script`、`javascript:`、`onclick`、`v-html`、`eval` 或 `dangerouslySetInnerHTML`。
+- **最小披露**：日志、事件、审计、模型调用记录与执行 artifact 必须经过 `internal/redact` 脱敏，禁止明文记录 Token、密码、Cookie、API Key 或未脱敏的敏感载荷。
+
+---
+
+## 4. API 契约同步规范（强制）
+
+`API_REFERENCE.md` 是本项目**所有对外 HTTP 端点、SSE 事件、UI Block 白名单与 MCP 协议的唯一事实来源**（英文单一文档，通过 banner 分隔 **Part A — Chat Endpoints** `/api/chat/*` 与 **Part B — Management Endpoints** 其余 `/api/*`、`/mcp`、`/health`）。
+
+> **强制规则：只要对任意 HTTP 路由、MCP 工具、请求/响应字段、状态码、SSE 事件或 UI Block 白名单进行了增删改，必须在同一次变更中同步更新 `API_REFERENCE.md`，无例外。**
+
+变更自检清单：
+1. 路由有变化时，同步更新 `internal/httpserver/router.go` 中的 `Routes()` 清单（可通过 `make routes` 导出核对）。
+2. 在 `API_REFERENCE.md` 中定位 Part A 或 Part B，更新对应的「Endpoint Overview」表、「Detailed Endpoint Description」小节及「Request/Response Models」。
+3. 若涉及 SSE 事件或 UI Block，同步更新 Part A 第 4 / 第 5 节以及前端渲染器。
+4. 若涉及 MCP 工具，同步更新 Part B 第 9 节与 `internal/mcp/`。
+5. **禁止**新建其他 API 文档替代 `API_REFERENCE.md`，**禁止**将其拆分为多语言或多份文件，**禁止**删除 Part A / Part B 的 banner 分隔注释。
+
+---
+
+## 5. 常见变更操作手册
+
+### 5.1 新增或修改 HTTP 端点 / MCP 工具
+1. 业务逻辑写在 `internal/app`（或对应的领域包），不要写在 handler 里。
+2. 在 `internal/httpserver/router.go` 注册路由并同步更新 `Routes()`；或在 `internal/mcp/` 注册工具。
+3. 补充单元/集成测试（覆盖鉴权、项目边界、参数错误与正常返回）。
+4. 按第 4 节要求同步更新 `API_REFERENCE.md`。
+
+### 5.2 新增建图框架适配器
+1. 在 `internal/build/adapters.go` 中实现 `FrameAdapter` 并在 `DefaultRegistry()` 注册（保持纯 Go、无 CGO 依赖）。
+2. 在 `backend_for_test/` 补充或复用对应语言的代表样例。
+3. 在 `internal/build/` 增加适配器提取与路径前缀合并测试，验证无误提/漏提。
+
+### 5.3 新增 UI Block 类型
+1. 在 `internal/contract/uiblock.go` 更新白名单与校验规则，并补充恶意载荷拒绝测试。
+2. 在 `internal/agent/blocks.go` 补充生成逻辑（如需要）。
+3. 在 `frontend/src/` 补充对应受控渲染组件（禁止 `v-html` / 动态脚本）。
+4. 同步更新 `API_REFERENCE.md` Part A 第 5 节。
+
+### 5.4 修改前端、国际化与内嵌产物
+- **禁止硬编码文案**：修改 `frontend/` 时，严禁在组件或脚本中硬编码面向用户的可见文本（按钮、标题、占位符、状态提示、错误文案等）；必须统一走 `vue-i18n`，并同步更新 `frontend/src/i18n/messages/` 下的 `zh-CN.ts`、`en-US.ts`、`ja-JP.ts` 三个语言包，保持键集合一致。
+- 前端产物由 `make assets` 从 `frontend/` 构建至 `internal/webui/static/`（**不入仓**，构建单体二进制前必须执行）。
+- `make assets` 强制关闭 sourcemap（`--sourcemap=false`），以将内嵌产物体积控制在 20 MB 预算内；且 `internal/webui/webui.go` 使用 `//go:embed all:static`（保留 `all:` 前缀，否则以下划线开头的 Vite chunk 会丢失导致线上白屏）。
+- 改完前端后必须跑 `make assets && make static-verify`，校验体积预算、无 sourcemap 与不可变资源指纹契约。
+
+### 5.5 修改桌面端 `matchbox-gui`
+- 所有涉及 Fyne 的源码必须保留 `//go:build gui` 标签。
+- 使用 `make gui` 与 `make gui-test`（需 `CGO_ENABLED=1`）单独构建与验证，确保 `go test ./...` 与 `docker build .` 仍能在 `CGO_ENABLED=0` 下无 GUI 依赖通过。
+
+---
+
+## 6. 构建、验证与编码规范
+
+### 6.1 常用验证命令（详见 `Makefile`）
+
+```bash
+make fmt            # gofmt 格式化 ./cmd 与 ./internal
+make vet            # go vet ./...
+make lint           # go vet + golangci-lint run ./...（遵循 .golangci.yml）
+make test           # go test -count=1 ./...
+make race           # CGO_ENABLED=1 go test -race -count=1 ./...
+make assets         # vue-tsc + vite build 输出到 internal/webui/static
+make static-verify  # 校验内嵌前端产物预算与不可变契约
+make build          # 构建 server / mcpverify / migrate
+make gui            # 构建 matchbox-gui（-tags gui）
+make routes         # 导出所有已注册 HTTP 路由 JSON
+```
+
+### 6.2 编码、文档与测试要求
+- **语言与国际化规范**：
+  - 新增或修改的代码注释、文档字符串使用**简体中文**；标识符、官方 API 名称与 `API_REFERENCE.md` 保持英文。
+  - 前端可见文案严禁硬编码，必须同步维护 `zh-CN.ts` / `en-US.ts` / `ja-JP.ts` 三语词条。
+  - 修改自述文件时，必须同步更新 `README.md`（简体中文）、`README.en-US.md`（英文）与 `README.ja-JP.md`（日文）三个版本，保持信息口径一致（`API_REFERENCE.md` 除外，始终保持单一英文文档）。
+  - 本文件 `AGENTS.md` 自身须保持精炼，总大小**严格不超过 32 KB（32,768 字节）**，避免被部分 AI Agent 截断或舍弃。
+- **禁止静默吞错**：外部调用、计费、上下文生成、持久化等失败路径必须显式返回或记录结构化日志，禁止静默忽略关键错误。
+- **测试要求**：测试必须验证真实行为（契约完整性、策略与审批分支、幂等与中断恢复去重、事件落账、传输边界、白名单拦截），不得用无断言的“能编译/能导入”测试敷衍。
+- **依赖克制**：优先使用 Go 1.27 标准库与现有依赖；引入新第三方库前必须确认不可替代且不破坏 `CGO_ENABLED=0` 主服务构建。
+- **现状与规划分离**：文档与注释中只把当前代码已实现的能力写成事实，不得将尚未实现的传输协议（如 TCP/本地函数调用）、反编译或分布式存储写成已具备功能。

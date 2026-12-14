@@ -1,361 +1,160 @@
-<div align="center">
-
 # LUI-for-All
 
-**自然言語で、あらゆるシステムを操作する。**
+[简体中文](README.md) | [English](README.en-US.md) | 日本語
 
-*Language User Interface · ゼロ侵襲導入/撤去 · エンタープライズ級セーフティ · 全インターフェース型対応*
-</div>
+**既存の HTTP 業務バックエンドを改修することなく、制御可能な自然言語インターフェース層（LUI）を構築します。**
 
----
-
-> 言語: [简体中文](README.md) | [English](README.en-US.md) | **日本語**
-
-> 開発者プロトコル: [API リファレンス](API_REFERENCE.md)（チャット `/api/chat/*` + 管理エンドポイント、英語版単一ドキュメント）
-
-## 解決する課題
-
-多くの業務システムは機能が強力である一方、操作が複雑です。ユーザーは多層メニューの移動、条件の組み合わせ、フォーム入力を繰り返さないと業務を完了できません。
-
-**LUI-for-All** は既存システムの横に独立フォルダとして配置され、既存コードを変更せずに自然言語操作レイヤーを提供します。
-
-```text
-ユーザー: 「先週の承認待ち購買申請を金額降順で一覧化し、
-50,000超をハイライトして。」
-
-LUI: [意図理解 -> 既存 API 呼び出し -> テーブル + ハイライト表示]
-     ✓ 既存コードは未変更
-```
+対象システムの OpenAPI 仕様書またはソースコードディレクトリを取り込むだけで、ルートを自動検出し、バージョン管理された `RouteMap` と `CapabilityGraph` を生成します。生成後は**内蔵 Web UI**、**`/api/chat/*` ストリーミング API**、および **MCP（Model Context Protocol）** を通じて、サーバー側の権限検証・安全ポリシー・書き込み操作の承認フロー・冪等性制御・完全な監査ログのもとで、人や外部 AI エージェントから安全に業務システムを操作できます。
 
 ---
-
-### Claw エコシステムにおける LUI-for-All の位置づけ
-
-2026年初頭、オープンソース AI エージェント **OpenClaw** が世界的な現象となった — GitHub スター数が30万を超えて1位を獲得し、国内外で「エビ飼育ブーム」が巻き起こった。OpenClaw は AI を「Q&A チャットボット」から「24時間デジタルワーカー」へと進化させた：WhatsApp や Telegram 等のメッセージングプラットフォームを通じて指令を受け、ユーザーのコンピュータを自律的に操作する — シェルコマンド実行、ブラウザ制御、ファイル管理、メール送信をこなし、**自然言語駆動のローカル自動化**を実現した。
-
-Claw エコシステムは急速に派生し、ClawMobile（モバイル版）、エンタープライズ向け WorkBuddy、AutoClaw 等の亜種が次々と登場。テンセントクラウドやアリババクラウドがワンクリックデプロイを提供し、中国モデルベンダー（Kimi、MiniMax、Step）が競って対応した — 新たなエージェントエコシステムが形成された。
-
-**しかし、すべての Claw に共通する盲点がある：業務システムの内部に手が届かない。**
-
-Claw が得意なのは汎用デスクトップ自動化 — ブラウザを開き、ボタンをクリックし、フォームを埋める作業だ。しかし企業の中核システムは **API エンドポイントとデータベース** を操作対象としており、GUI 要素ではない。ERP の購買承認フロー、CRM の顧客注文管理、OA の多段階承認チェーン — こうした場面で Claw は「擬似クリック」に後退せざるを得ず、信頼性もセキュリティも確保できない。
-
-**LUI-for-All は、Claw エコシステムの最後のリンクを補完する：**
-
-| | Claw ファミリー | LUI-for-All |
-|---|---|---|
-| 操作対象 | ローカルデバイス、ブラウザ、ファイルシステム | 企業業務システム API |
-| 交互方式 | GUI 自動化（クリック/スクリーンショット） | ネイティブ API 呼び出し（構造化・監査可能） |
-| セキュリティモデル | OS レベル権限 | 5段階安全分類 + 人手承認ゲート |
-| 適用シーン | 個人生産性、汎用自動化 | 企業業務操作、複数システム連携 |
-
-Claw が MCP プロトコルを通じて LUI-for-All に接続すると、**企業システムに手を伸ばせる能力** を獲得する — 擬似クリックではなく、能力マップによるインターフェース意味理解、安全ポリシーマトリクスによるリスク管理、Human-in-the-loop による重要操作保護。Claw は「いつやるか」を担い、LUI は「どう安全にやるか」を担う。
-
-つまり：Telegram 上で Claw に「先週の承認待ち購買申請を金額順に並べて」と伝えると、Claw は MCP 経由で LUI-for-All に指令を転送。LUI が自動的に意図を認識し、ERP API を呼び出し、構造化データテーブルを返す — 全行程が監査可能で、トレース可能で、書き込み操作はユーザーの確認を必要とする。
 
 ## 主な特徴
 
-1. ゼロ侵襲導入・簡単撤去
-- 既存プロジェクト横に独立配置
-- 既存コードへのアクセスは原則 read-only
-- 実行時の書き込みは `workspace/` に隔離
-- **マルチプロジェクト管理**に対応 — 各プロジェクトが独立した能力マップ、セッション、権限隔離を持つ
+- **デュアルトラック機能検出（OpenAPI + 多言語ソース解析）**
+  - OpenAPI 仕様の自動取得に加え、6 種類の Pure Go 構造化ルートアダプターを内蔵しています：Python デコレーター（FastAPI / Flask 等）、Django URLConf、Java Spring、ASP.NET Core、Node.js / TypeScript（Express / NestJS / Fastify 等）、Go Web（Gin / Echo / Fiber / Chi / `net/http`）。
+  - LLM を用いて自然言語向けの機能説明と安全レベルを補完し、LLM 未設定時やエラー時は決定論的ルールへ自動フォールバックするため、グラフ構築をブロックしません。
+- **制御可能・中断可能・監査可能な実行ループ**
+  - **CloudWeGo Eino** による Agentic Loop とチェックポイント中断・再開（`StatefulInterrupt`）を採用しています。
+  - LLM は実行候補とパラメータの提案のみを行い、すべての外部呼び出しは迂回不能なサーバー側実行ファサードを通過します：**認証・ロール到達性検証 → 安全ポリシー判定 → 書き込み/高リスク操作の人手承認ゲート → 冪等キー確保 → HTTP 通信 → 機密マスク・監査記録**。
+  - タスク実行履歴・イベントストリーム・承認決定・HTTP 実行記録を永続化し、イベントリプレイとエンドツーエンド監査に対応します。
+- **3 つの連携インターフェース**
+  1. **内蔵 Web UI**：管理者コンソール（プロジェクト管理、ロールプロファイル、承認、監査ログ、LLM・システム設定）とエンドユーザー向けチャット画面（`/:slug`）を標準搭載し、Admin / User デュアルチャネル JWT 認証に対応します。
+  2. **カスタムフロントエンド向けプロトコル（`/api/chat/*`）**：統一された SSE ストリーミング、承認再開、およびサーバー側ホワイトリスト制の **UI Block**（テキスト、メトリクスカード、データテーブル、ECharts、確認パネル、フィルターフォーム、タイムライン、差分表示、制御済み A2UI）を提供し、任意 HTML やスクリプトの注入を厳禁しています。
+  3. **外部エージェント連携（`/mcp`）**：Streamable HTTP JSON-RPC（`/mcp/`）と SSE 通知（`/mcp/sse`）により、`list_projects`、`get_project_capabilities`、`chat`、`get_task_run_result`、`get_session_history` の 5 ツールを公開します。
+- **シングルバイナリ配信**
+  - Go 1.27 バックエンドに Vue 3 フロントエンドを `go:embed` で埋め込み、ローカル WAL ストレージ（`workspace/lui-go.wal`）を採用。**バイナリ 1 つ + `workspace` ディレクトリ**だけで動作し、外部 DB やリバースプロキシは不要です。
+  - LLM プラットフォーム・暗号化キー・クォータ・使用量を一元管理する `matchbox` を内蔵し、Web UI またはオプションの Fyne デスクトップ管理アプリ（`cmd/matchbox-gui`）から管理できます。
 
-2. デュアルチャネル認証：管理者 + エンドユーザー
-LUI は **デュアルチャネル JWT 認証**を実装し、プロジェクト管理者とプロジェクトのすべてのユーザーの両方が利用できるシステムを実現：
+---
 
-- **管理者チャネル**（`sub=lui-admin`）：プロジェクト管理者が LUI 独立パスワードでログイン。プロジェクト作成、能力設定、ロールプロファイル管理、監査ログ閲覧など、全局管理権限を持つ。
-- **ユーザーチャネル**（`sub=lui-user`）：エンドユーザーは **対象システム自身のログインエンドポイント**で認証。LUI がログインを代理し、制限付き JWT を発行。ユーザーは自分のロールプロファイルで許可されたインターフェースのみアクセス可能で、真のプロジェクトレベル権限隔離を実現。
+## アーキテクチャ概要
 
-**ロールプロファイル機構**：管理者は異なるロール（例：「一般ユーザー」「部門管理者」）のロールプロファイルを作成できる。システムはそのロールの資格情報で各ルートの到達可能性（`RouteAccessibility`）を自動プローブし、精緻なインターフェースホワイトリストを生成。マッチしないユーザーはデフォルトロールプロファイルにフォールバック。
+LUI-for-All は**構築フェーズ**と**実行フェーズ**をバージョン付きコントラクトで厳密に分離しています：
 
-これにより：
-- 1台のデバイス上のすべてのバックエンドを独立プロジェクトとしてオンボーディング可能
-- 各プロジェクトの一般ユーザーは、プロジェクト内蔵の認証システムでログイン後、自然言語で **自分の権限範囲内** のインターフェースを操作可能
-- LUI は真に汎用的で安全な Language User Interface となる
-
-3. OpenAPI + Tree-sitter AST のハイブリッド発見
-- まず `OpenAPI/Swagger` を優先取り込みし、構造化されたルートを高速取得
-- 統一 AST 抽出層（`FrameAdapter + get_tree_sitter_query`）で実装コード（Handler）まで取得
-- 6 アダプタに標準対応: Python デコレータ（FastAPI、Flask、Sanic、Starlette、Litestar、aiohttp、Bottle、Quart）、Django URLConf（DRF 含む）、Node.js/TypeScript（NestJS、Express、Fastify、Koa Router、Hono、Elysia、Restify、Node ネイティブ）、Java（Spring Boot、Spring MVC）、C#（ASP.NET Core 属性ルート + Minimal API）、Go（Gin、Echo、Fiber、Chi、基礎 net/http）
-- OpenAPI が未公開/到達不可でも `source_path` を使って AST 発見へ自動フォールバック
-- ルート引数表記（例: `:id -> {id}`）を正規化し、フレームワーク差異を吸収
-
-### 代表構文カバレッジ（7 サンプル）
-
-リポジトリには 7 つの代表サンプルがあり、二段抽出（ルート発見 + ハンドラ実装抽出）で検証済みです。
-
-| 代表サンプル | ルート構文ファミリー | 現行アダプタのカバレッジ対象（同ファミリー） | 理論上の横展開（アダプタ拡張が必要） |
-|---|---|---|---|
-| `fastapi_sample` | Python デコレータルーティング（`@router.get`, `@app.post`） | FastAPI、Flask、Sanic、Starlette、Litestar、aiohttp、Bottle、Quart | Ruby Sinatra/Grape、PHP Slim |
-| `node_sample` | Node 呼び出しチェーン型（`app.get()`, `router.post()`） | Express、Fastify、Koa Router、Hono、Elysia、Restify | PHP Laravel/Lumen/Slim、Ruby Hanami |
-| `django_sample` | URLConf 集約型（`path/re_path/include`） | Django、Django REST Framework | Ruby on Rails（`routes.rb`）、PHP Laravel（`routes/web.php`） |
-| `springboot_sample` | コントローラ注解型（クラス前置 + メソッド注解） | Java Spring Boot、Spring MVC | PHP Symfony 属性ルート |
-| `aspnetcore_sample` | Minimal API + Controller 属性（`MapGet/MapPost/MapMethods`、`[HttpGet]`） | ASP.NET Core Minimal API、ASP.NET Core 属性ルート | Java Javalin/Spark、Go net/http + mux |
-| `go_gin_sample` | グループ化チェーン登録（`Group + METHOD(path, handler)`） | Gin、Echo、Fiber、Chi | Rust Actix/Axum、PHP Slim |
-| `node_native_sample` | 非フレームワーク命令型ディスパッチ（`if (method && path)`） | Node.js built-in http | Python wsgiref/werkzeug 命令型ディスパッチ、Ruby Rack、PHP Swoole |
-
-注記:
-
-- 「現行アダプタのカバレッジ対象」は、同じ AST ルーティング構文を共有し、実装済み抽出ロジックで対応できる対象を示します。
-- リポジトリで直接検証済みなのは 7 つの代表サンプル本体です: `backend/test/test_route_extractor_representative_samples.py`。
-- 「理論上の横展開」は構文が近いため抽出可能性が高いことを示し、正式対応には専用アダプタ追加が必要です。
-
-### AST 4 パラダイムへの正規化
-
-発見処理は現在、次の 4 つの AST ルーティング・パラダイムに正規化されています。7 サンプルは「フレームワーク代表」であり、新しいパラダイムではありません。
-
-- `decorator_metadata`: 注解/デコレータ由来のルート（FastAPI、Spring、ASP.NET Controller）
-- `call_registration`: 呼び出し登録型（Express/Fastify、Gin/Echo/Fiber/Chi、ASP.NET Minimal API）
-- `route_table`: 集中ルート表（Django URLConf）
-- `imperative_dispatch`: 命令型制御フロー分岐（Node native `if/switch`）
-
-4 種類とも同一の `RouteSnippet` に統一され、同じコード分割と LLM コンテキスト注入経路を通ります。
-
-### 探索レイヤー全体フロー（条件分岐付き）
-
-```mermaid
-flowchart TD
-     A[discover_project project_id, base_url, openapi_path, source_path] --> B{OpenAPI 取り込み成功?}
-     B -- はい --> C[ingest_openapi RouteMap source=openapi を生成]
-     B -- いいえ --> D{source_path は提供済み?}
-     D -- いいえ --> E[探索失敗 OpenAPI エラーを返却]
-     D -- はい --> F[ingest_semantic_routes AST セマンティック探索 RouteMap source=ast を生成]
-
-     C --> G[generate_project_context]
-     F --> G
-     G --> H[build_capability_graph]
-
-     H --> I{source_path は提供済み?}
-     I -- いいえ --> J[ソース精密抽出をスキップ 全ルートを規則フォールバック]
-     I -- はい --> K[RouteExtractor.extract_batch route_pairs]
-
-     K --> L{アダプタ検出成功?}
-     L -- いいえ --> M[全ルート snippet=None]
-     L -- はい --> N[Adapter.extract_all_routes]
-
-     N --> O{Tree-sitter と Query は利用可能?}
-     O -- いいえ --> P[fallback_extract_all_routes]
-     O -- はい --> Q[ソース走査 AST Query captures から RouteSnippet 生成]
-
-     P --> R[対象ルートごとに照合]
-     Q --> R
-
-     R --> S{route_id 完全一致?}
-     S -- はい --> T[候補から code 最長を採用]
-     S -- いいえ --> U{path_matches で曖昧一致?}
-     U -- はい --> T
-     U -- いいえ --> V[当該ルート snippet=None]
-
-     T --> W[命中片を約 32K で分割]
-     V --> W
-     M --> W
-
-     J --> X[CapabilityGraph 組み立て]
-     W --> Y{解析可能チャンクあり?}
-     Y -- いいえ --> Z[analysis_map は空]
-     Y -- はい --> AA[各チャンクを並列 LLM 解析]
-     AA --> AB[analysis_map を統合]
-     Z --> X
-     AB --> X
-
-     X --> AC{ルートに AI 解析あり?}
-     AC -- はい --> AD[AI の domain safety summary を採用]
-     AC -- いいえ --> AE[HTTP Method 規則でフォールバック]
-
-     AD --> AF[RouteMap Capability Project 状態を保存]
-     AE --> AF
-     AF --> AG[探索完了]
+```text
+[構築フェーズ — internal/build]
+  OpenAPI / ソースコード ──▶ 構文アダプター + セマンティック解析 ──▶ バージョン付き RouteMap & CapabilityGraph (WAL)
+                                                                                 │
+                                                                                 ▼
+[実行フェーズ — internal/agent + internal/execution]
+  Web UI / /api/chat/* / MCP
+       │
+       ▼
+  app.Service ──▶ Eino Agentic Loop（候補呼び出しを生成。LLM 未設定時はルール編排にフォールバック）
+                       │
+                       ▼
+  execution.Facade（迂回不可）：
+    コントラクト束縛 ─▶ 権限/ポリシー ─▶ 承認ゲート ─▶ 冪等確保 ─▶ HTTP 転送 ─▶ マスク / イベント / 監査
 ```
 
-4. 全インターフェース型対応：即時 / ストリーミング / ページネーション — AI 自動検出・適応
-
-能力構築フェーズで、システムは各ルートの応答モード（`response_mode`）を自動分析し、3つのカテゴリに分類：
-
-| 応答モード | 典型的シナリオ | AI 収集戦略 |
-|---|---|---|
-| `instant` | 通常の CRUD、クエリ、書き込み操作 | 単一リクエスト-レスポンス、直接返却 |
-| `streaming` | SSE リアルタイムプッシュ（メトリクスストリーム、アラートストリーム、通知） | `stream_call`：時間ウィンドウ / イベント数 / スナップショット；ハートビートフィルタリングと `[DONE]` 終了検出に対応 |
-| `paginated` | カーソルページネーション（`next_cursor`）、オフセットページネーション（`page/page_size`） | `stream_call`：自動ページめくり、カーソルとオフセット両プロトコルに対応、自動検出・適応 |
-
-実行時、AI が能力リストで `📡SSEストリーミング` または `📄ページネーション追加` マーク付きのインターフェースを見つけると、通常の `call` ではなく `stream_call` アクションを自動選択。戦略に従ってデータを収集し、圧縮サマリー（サンプリング率と統計サマリー付き）を返却。生ストリームをそのままユーザーに流すことはない。
-
-**ハードリミット保護**：最大収集時間 60秒、最大イベント数 500、単一イベント 4KB、総結果 32KB。超過時は先頭と末尾を保持しつつ均一サンプリング — AI はこれらの制限を上書きできない。
-
-5. 宣言的 UI ホワイトリスト（9 種）
-- モデル出力は JSON ブロックのみ
-- HTML/JS/CSS の直接出力は禁止
-- 対応 9 種: `text_block`, `metric_card`, `data_table`, `echart_card`, `confirm_panel`, `filter_form`（予約型、現状はローカル提示のみ）, `timeline_card`, `diff_card`, `a2ui`（受控 GenUI サブセット）
-- 実行時は主に `a2ui` + `confirm_panel` を生成、未知型は描画しない
-
-6. LangGraph 実行核 + 人間承認ゲート（4 ノード: `agent_entry` → `agentic_loop` → `summarize` → `emit_blocks`）
-- 書き込みリスク操作は `interrupt()` で強制停止
-- `POST /api/chat/resume` で断点再開、監査ログを保持
-- 安全等級はサーバ側能力表で再判定、LLM 自己申告のみに依存しない
-
-7. AG-UI + SSE リアルタイムイベント
-- ノード進捗をリアルタイム配信
-- 推論・出力をストリーミング表示
-- 承認要求時に UI 側を即時割り込み
-
-8. エンドツーエンド可観測性
-- 業務 Trace ID（`TaskRun.trace_id`）を API 層、Graph 層、HTTP 実行層で統一
-- checkpoint はメモリ型（`interrupt` 再開用）、永続の正本は `TaskRun` 落庫
-
-9. マルチモデルゲートウェイ
-- Agent Matchbox を内蔵
-- モデル切替時に業務コード変更不要
-
-10. Docker / ローカル環境の自動接続解決
-- 実行環境に応じてサンプル接続先を自動解決
-- Docker ではサービス DNS 名、ローカルでは `localhost` を使用
-- `test-connection` と `fetch-routes` は `source_path` による AST フォールバックに対応し、OpenAPI 到達不可でも導入フローを継続可能
-
-11. カスタム GUI 対応のプラガブル chat プロトコル
-- 開発者は `chat` エンドポイントへ直接接続し、既存フロントエンドを差し替えてもバックエンド実行ロジックはそのまま利用可能
-- AI 進捗、HTTP 呼び出し記録、承認要求/承認履歴、思考ストリーム、9 種 UI ブロックを完全カバー
-- 伝送境界を明確化: ストリーミングは SSE、履歴/監査リプレイは通常 JSON API
-- `/api/chat/*` はカスタム GUI の**唯一推奨インターフェース**。内蔵フロントエンドの `/api/sessions/*` は内部レガシーインターフェース
-
-詳細プロトコル: [API リファレンス — チャットエンドポイント Part A](API_REFERENCE.md#part-a--chat-endpoints)
-
-管理 API（プロジェクト管理・認証・設定・LLM 設定・監査等）: [API リファレンス — 管理エンドポイント Part B](API_REFERENCE.md#part-b--management-endpoints)
-
-12. OpenClaw との MCP 連携（マルチチャネル実行ゲートウェイ）
-
-> 製品ポジショニングについては、上記 [Claw エコシステムにおける LUI-for-All の位置づけ](#claw-エコシステムにおける-lui-for-all-の位置づけ) を参照。
-
-- OpenClaw の最大の価値は、自然言語だけで完全自動・無人運転の処理を進められることです。人が毎回クリックしなくても、AI が自分の端末・アカウント・チャネル上で動き続けます。
-- LUI-for-All と組み合わせると、OpenClaw が入口と会話の受け渡しを担当し、LUI-for-All が業務実行、承認、監査を担当します。
-- LUI-for-All と組み合わせると、OpenClaw の無人運転に、個別プロジェクトへ深く入り込む手足が付きます。
-- OpenClaw 上で自然言語の依頼を受け、そのまま LUI-for-All の専属プロジェクト、API、ワークフローへ流せます。
-- MCP は全自動チャネルです。管理者が全体既定動作を `allow` に切替えた場合のみ実行され、書込は既定でスキップ（拒否として再開）され、内蔵チャット UI での承認が必要です。SSE 進捗とタスク結果は追跡可能です。
-
-接続手順:
-
-1. OpenClaw を起動し、自然言語自動化の入口として動かします。
-2. OpenClaw 側で LUI-for-All を MCP ツールとして登録するか、OpenClaw のセッションを MCP クライアントへ橋渡しします。
-3. LUI-for-All 側で MCP のトークンとゲートウェイ URL を設定し、OpenClaw から専属プロジェクトへ入れるようにします。
-4. まずは読み取り専用の機能で接続確認し、その後に承認付きの業務操作を順番に追加します。
+---
 
 ## クイックスタート
 
-### 必要環境
+### 方法 1：Docker Compose で起動（推奨）
 
-- Python 3.13（Conda 推奨）
-- Node.js 18+ / pnpm 10
-- OpenAPI 公開を推奨（`/openapi.json` など）
-- OpenAPI 未公開の場合は、AST 発見のため `source_path`（アクセス可能なソースコードパス）を指定
-
-### 1. クローン
+同梱の `docker-compose.yml` により、LUI-for-All 本体と動作確認用の FastAPI / Node.js サンプルバックエンドをまとめて起動できます：
 
 ```bash
-git clone https://github.com/your-org/lui-for-all.git
-cd lui-for-all
+docker compose up -d --build
 ```
 
-### 2. バックエンド準備と設定
+起動後、`http://localhost:6689` にアクセスします：
+1. 初回セットアップで管理者アカウントを作成してログインします。
+2. 「設定 / LLM 管理」でモデルプラットフォームと API キーを設定します。
+3. 「プロジェクト」から同梱サンプル（`http://sample-fastapi:8010` または `http://sample-node:8020`）あるいは任意の業務バックエンドを取り込み、機能検出を実行すると対話操作を開始できます。
+
+### 方法 2：ソースからビルド・実行
+
+動作要件：**Go 1.27+**、**Node.js 20.19+ / 22.12+**、**pnpm 10+**。
 
 ```bash
-conda create -n lui python=3.11 -y
-conda activate lui
-pip install -r backend/requirements.txt
+# 1. フロントエンド依存関係をインストールし、埋め込み用静的アセットをビルド（internal/webui/static へ出力）
+cd frontend && pnpm install && cd ..
+make assets
 
-# macOS/Linux
-cp backend/.env.example backend/.env
-
-# Windows PowerShell
-# Copy-Item backend/.env.example backend/.env
+# 2. サーバーを起動（デフォルト :6689、データ保存先 workspace/）
+make run
 ```
 
-重要な設定メモ:
-
-- `backend/.env` は `LUI_*` の全体設定用です（例: `LUI_DB_PATH`, `LUI_MCP_API_TOKEN`）。
-- Matchbox の主鍵 `LLM_KEY` は `backend/.env` からは読み込みません。
-- 初回起動後、`workspace/agent_matchbox/.env` が生成され、`LLM_KEY` はそこから読み込まれます。
-- Matchbox の保存先を変更したい場合は、システム環境変数 `AGENT_MATCHBOX_HOME` を設定してください。
-
-### 3. フロントエンド準備
+単体リリースバイナリのビルド（フロントエンド埋め込み + PGO 適用）：
 
 ```bash
-cd frontend
-pnpm install
+make assets
+make exe        # Windows 単体バイナリ: bin/lui-for-all.exe
+# Linux/macOS の場合:
+make build      # bin/lui-server, bin/lui-mcpverify, bin/lui-migrate
 ```
 
-### 4. 起動
+オプションの Fyne デスクトップ LLM 管理ツールをビルドする場合（ローカル CGO および OpenGL/グラフィックライブラリが必要）：
 
 ```bash
-# ターミナル 1
-cd backend
-conda run -n lui uvicorn app.main:app --reload --port 6689
-
-# ターミナル 2
-cd frontend
-pnpm dev
+make gui        # bin/matchbox-gui (-tags gui)
 ```
 
-起動後のヘルスチェック（任意）:
+> ヒント：Go バイナリを再ビルドせずにフロントエンドを差し替えたい場合は、`LUI_FRONTEND_DIST` に `index.html` を含むディレクトリを指定するか、`cd frontend && pnpm dev` でフロントエンド開発サーバーを利用できます。
 
-```bash
-# macOS/Linux
-curl http://localhost:6689/health
+---
 
-# Windows PowerShell
-Invoke-RestMethod http://localhost:6689/health
+## 主な環境変数
+
+設定はプロセス環境変数または `workspace/.env` で指定します（環境変数が優先。`LUI_JWT_SECRET` 未設定時は初回起動時に自動生成され `workspace/.env` へ保存されます）：
+
+| 変数名 | デフォルト値 | 説明 |
+|---|---|---|
+| `PORT` | `6689` | HTTP 待ち受けポート |
+| `LUI_WORKSPACE_DIR` | `workspace` | `.env`・WAL・状態ファイルの保存ディレクトリ |
+| `LUI_DB_PATH` | `workspace/lui.db` | WAL 保存先ディレクトリの基準パス（同階層に `lui-go.wal` を作成） |
+| `LUI_JWT_SECRET` | 自動生成 | Admin / User JWT の署名シークレット |
+| `LUI_MCP_API_TOKEN` | 空（無効） | MCP 認証用 Bearer トークン（未設定時は外部 MCP 呼び出しを拒否） |
+| `LUI_SAFETY_DEFAULT_ACTION` | `confirm` | 書き込み操作のデフォルトポリシー動作（管理画面から動的変更可） |
+| `LUI_DEMO_MODE` | `false` | デモログインモードの有効化 |
+| `LLM_KEY` | — | LLM API キー暗号化用のマスターキー |
+| `AGENT_MATCHBOX_HOME` | `workspace/agent_matchbox` | LLM 設定センターのデータディレクトリ（`matchbox-gui` と共有） |
+| `LUI_OTLP_ENDPOINT` | 空（無効） | OpenTelemetry OTLP エクスポート先エンドポイント |
+| `LUI_FRONTEND_DIST` | `frontend_dist` | 埋め込み UI を上書きする任意の外部フロントエンドディレクトリ |
+
+テンプレート全体は [.env.example](.env.example) を参照してください。
+
+---
+
+## MCP 連携
+
+`LUI_MCP_API_TOKEN` を設定すると、外部 AI クライアントから Streamable HTTP で接続できます：
+
+- **JSON-RPC エンドポイント**：`POST http://<host>:6689/mcp/`（ヘッダー：`Authorization: Bearer <LUI_MCP_API_TOKEN>`）
+- **SSE 通知チャネル**：`GET http://<host>:6689/mcp/sse`
+- **公開ツール**：
+  - `list_projects`：取り込み済みプロジェクト一覧を取得
+  - `get_project_capabilities`：ドメイン・安全レベル・キーワードでプロジェクト機能を検索
+  - `chat`：対象プロジェクトへ自然言語指示を送信（`session_id` 指定でマルチターン文脈を維持）
+  - `get_task_run_result`：過去タスクの実行結果とアーティファクトを取得
+  - `get_session_history`：セッションの会話履歴を取得
+
+ローカル環境での MCP 疎通確認には `make mcp-verify` を使用できます。
+
+---
+
+## リポジトリ構成とドキュメント
+
+```text
+cmd/
+  server/            メインサーバー CLI（serve / healthcheck / probe / routes / version）
+  matchbox-gui/      オプションの Fyne デスクトップ LLM 設定ツール（-tags gui）
+  mcpverify/         MCP 接続・コントラクト検証 CLI
+  migrate/           旧データから WAL への移行 CLI
+internal/            Go バックエンド各パッケージ（build / contract / agent / execution / app / store / httpserver / mcp / webui ...）
+frontend/            Vue 3 + TypeScript + Vite フロントエンド
+backend_for_test/    回帰テスト・デモ用の多言語サンプルバックエンド
+legacy/python/       初期 Python 版の読み取り専用アーカイブ（メインビルド対象外）
 ```
 
-### 5. 最初のプロジェクト接続
+- **API リファレンス（唯一の真実の情報源）**：[API_REFERENCE.md](API_REFERENCE.md)（起動後は `/docs`、`/redoc`、`/openapi.json` でも閲覧可能）
+- **アーキテクチャ不変条件・AI 協業規約**：[AGENTS.md](AGENTS.md)
+- **コントリビューションガイド**：[CONTRIBUTING.md](CONTRIBUTING.md)
 
-`http://localhost:5173` を開き、まず OpenAPI URL（例: `http://your-app/openapi.json`）を入力してプロジェクトを登録します。
-
-OpenAPI がない場合でも、`source_path` のみで登録可能です。発見処理は自動的に AST モードへ切り替わります。
-
-## アーキテクチャ
-
-```mermaid
-flowchart TB
-    subgraph FE["フロントエンド (Vue 3 + Vite)"]
-        Pages["ChatPage / ProjectsPage / SettingsPage"]
-        Render["SSE イベントストリーム + AG-UI プロトコル + UI Block レンダラー"]
-        Pages --> Render
-    end
-    subgraph BE["バックエンド (FastAPI)"]
-        API["/api/chat / /api/sessions / /api/projects / /api/settings"]
-        subgraph ORCH["LangGraph 実行グラフ（4 ノード）"]
-            AE["agent_entry"] --> AL["agentic_loop"]
-            AL --> SUM["summarize"]
-            SUM --> EB["emit_blocks"]
-        end
-        subgraph PM["Project Modeler"]
-            Disc["OpenAPI + AST ルート発見"] --> Model["能力モデリングと意味クラスタリング"] --> Persist["能力マップ永続化"]
-        end
-        Matchbox["Agent Matchbox（マルチモデルゲートウェイ）"]
-        DB[("SQLite<br/>lui.db + メモリ checkpoint")]
-        API --> ORCH
-        API --> PM
-        ORCH <--> Matchbox
-        ORCH --> DB
-        PM --> DB
-    end
-    Render <-->|HTTP / SSE| API
-```
-
-### 技術スタック概要
-
-- Frontend: Vue 3 + Vite + Pinia + Vue Router + Element Plus
-- Protocol: AG-UI スタイル SSE + 宣言的 UI ブロック
-- Backend: FastAPI + LangGraph + SQLAlchemy + SQLite
-- Discovery: OpenAPI 取り込み + Tree-sitter AST フォールバック + 能力グラフ生成
-- Safety: ポリシーマトリクス + Human-in-the-loop
-
+---
 
 ## ライセンス
 
-本プロジェクトは Apache License 2.0 で提供されます。詳細は `LICENSE` を参照してください。
-
-Copyright (c) 2026 Mournight (AIdeaStudio)
-
-<div align="center">
-
-*言葉を、インターフェースに。*
-
-</div>
+[Apache License 2.0](LICENSE) のもとで公開されています。

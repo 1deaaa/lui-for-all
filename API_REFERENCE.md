@@ -975,7 +975,7 @@ The following endpoints are in the JWT whitelist and do not require a token:
 
 ## 1. Authentication
 
-Source: `backend/app/api/auth.py`
+Source: `internal/httpserver/handlers_core.go`
 
 ### 1.1 Endpoint Overview
 
@@ -1144,7 +1144,7 @@ Source: `backend/app/api/auth.py`
 
 ## 2. Project Management
 
-Source: `backend/app/api/projects.py`
+Source: `internal/httpserver/handlers_core.go`
 
 ### 2.1 Endpoint Overview
 
@@ -1598,7 +1598,7 @@ Source: `backend/app/api/projects.py`
 
 ## 3. Role Profiles
 
-Source: `backend/app/api/role_profiles.py`
+Source: `internal/httpserver/handlers_admin.go`
 
 ### 3.1 Endpoint Overview
 
@@ -1840,7 +1840,7 @@ Source: `backend/app/api/role_profiles.py`
 
 ## 4. Audit Queries
 
-Source: `backend/app/api/audit.py`
+Source: `internal/httpserver/handlers_core.go`
 
 ### 4.1 Endpoint Overview
 
@@ -2135,7 +2135,7 @@ Source: `backend/app/api/audit.py`
 
 ## 5. Approval Management
 
-Source: `backend/app/api/approvals.py`
+Source: `internal/httpserver/handlers_core.go`
 
 ### 5.1 Endpoint Overview
 
@@ -2287,7 +2287,7 @@ Source: `backend/app/api/approvals.py`
 
 ## 6. System Settings
 
-Source: `backend/app/api/settings.py`
+Source: `internal/httpserver/handlers_core.go`
 
 ### 6.1 Endpoint Overview
 
@@ -2344,7 +2344,7 @@ Source: `backend/app/api/settings.py`
 
 ## 7. LLM Model Management
 
-Source: `backend/app/api/llm_status.py`
+Source: `internal/httpserver/handlers_llm.go`
 
 ### 7.1 Endpoint Overview
 
@@ -2751,7 +2751,7 @@ data: [DONE]
 
 ## 9. MCP Protocol Endpoints
 
-Source: `backend/app/mcp/server.py`, `backend/app/main.py`
+Source: `internal/mcp/server.go`, `internal/httpserver/router.go`
 
 ### 9.1 Access Method
 
